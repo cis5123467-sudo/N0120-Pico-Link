@@ -1,12 +1,12 @@
 from pathlib import Path
-import runpy, struct, subprocess
+import os, runpy, struct, subprocess
 workspace=Path.cwd()
 b=workspace/'calcgpt'
 o=b/'artifacts'
 m=runpy.run_path(str(b/'bridge/package-slot-b.py'))
 read=m['read_dfu']
 elf=b/'os/epsilon-numai/epsilon/output/release/n0120/userland.onboarding.allow3rdparty.B.elf'
-nw=workspace/'numai/local/npm/_npx/30eb61eb3ea94bf6/node_modules/nwlink/bin/nwlink'
+nw=os.environ.get('NWLINK') or workspace/'numai/local/npm/_npx/30eb61eb3ea94bf6/node_modules/nwlink/bin/nwlink'
 r3=read(o/'epsilon-26.4.0-numai-pico-system-wifi-r3-slot-b.dfu')
 user=read(elf.with_suffix('.dfu'))[0x90420000]
 kernel=r3[0x90400000][:0x20000]

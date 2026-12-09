@@ -15,4 +15,4 @@ $(call all_objects_for,$(PATH_apps)/on_boarding/tutorial_view.cpp): SFLAGS += -I
 $(foreach k,$(_on_boarding_keys),$(OUTPUT_DIRECTORY)/$(PATH_apps)/on_boarding/keys/$(k).h): $(OUTPUT_DIRECTORY)/$(PATH_apps)/on_boarding/keys/%.h: $(OUTPUT_DIRECTORY)/$(PATH_apps)/on_boarding/keys/%.cpp ;
 SOURCES_apps += $(foreach k,$(_on_boarding_keys),$(call generated_sources_for,$(PATH_apps)/on_boarding/keys/$(k).cpp:-test))
 
-$(call i18n_without_universal,on_boarding/i18n/base)
+$(call i18n_with_universal,on_boarding/i18n/base)
