@@ -1,0 +1,24 @@
+#include <config/board.h>
+#include <ion.h>
+#include <ion/exam_mode.h>
+#include <ion/src/shared/init.h>
+#include <shared/boot/rt0.h>
+#include <shared/drivers/board_shared.h>
+#include <shared/drivers/usb.h>
+#include <stdlib.h>
+
+#include "isr.h"
+
+void __attribute__((noinline)) start() {
+  Ion::Device::Init::configureRAM();
+  Ion::Init();
+  // Initialize slotInfo to be accessible to Kernel
+  Ion::Device::USB::slotInfo();
+  // The launcher puts the app in a verified Slot B sector range. Keep the
+  // installed apps on this target when handing off from the running Slot A.
+  if (Ion::Device::Board::isRunningSlotA()) {
+    Ion::ExternalApps::deleteApps(Ion::ExamMode::get().isActive(), true);
+  }
+  ion_main(0, nullptr);
+  abort();
+}

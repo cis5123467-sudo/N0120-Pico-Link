@@ -1,0 +1,72 @@
+{
+  "name": "Kawaii",
+  "variables": {
+    "defaultCircleLevel": 0,
+    "iconFormat": 0,
+    "isAppNameBackgroundHover": 0
+  },
+  "colors": {
+    "_title_bar": "Toolbar / accent / battery: the main pink of the icons",
+    "YellowDark": "ff80aa",
+    "YellowLightBattery": "ffb8d4",
+    "YellowLight": "ffe6f0",
+    "LowBattery": "f04470",
+
+    "PurpleBright": "d6457f",
+    "PurpleDark": "9c2a56",
+    "PopUpTitleBackground": "d6457f",
+
+    "GrayWhite": "fff8fb",
+    "GrayBright": "ffeef5",
+    "GrayMiddle": "f8d9e7",
+    "GrayDarkMiddle": "e7b8cd",
+    "GrayDark": "cf93ae",
+    "GrayVeryDark": "9a5f7c",
+    "GrayDarkest": "5c2a46",
+
+    "Select": "ffd3e5",
+    "SelectDark": "f4a3c2",
+    "WallScreen": "fff7fb",
+    "WallScreenDark": "fbe3ee",
+
+    "Red": "f05276",
+    "RedLight": "ffd6df",
+    "Magenta": "f05b9b",
+    "MagentaLight": "ffd8e9",
+    "Pink": "ff80aa",
+    "PinkLight": "ffdce8",
+    "Turquoise": "69c9c2",
+    "TurquoiseLight": "d5f3ef",
+    "Blue": "8c9fe8",
+    "BlueLight": "e0e5fa",
+    "Orange": "f5a36c",
+    "OrangeLight": "ffe1c9",
+    "Green": "7fc995",
+    "GreenLight": "dff4e5",
+    "Brown": "a9826d",
+    "Purple": "9b5b91",
+    "BlueishGray": "9ba8b8",
+    "Cyan": "70d9d2",
+    "Violet": "b77ce8",
+    "VioletLight": "e8d5fa",
+    "Mint": "71cdb5",
+    "MintLight": "d4f3e8",
+
+    "TextColor": "5c2a46",
+    "TextColorHover": "9c2a56",
+    "WallpaperColor": "fff7fb",
+
+    "Black": "3f1f33",
+
+    "Python": {
+      "Text": "@GrayDarkest",
+      "Keyword": "d6457f",
+      "Operator": "8a5fd0",
+      "String": "178079",
+      "Number": "c2611f",
+      "Comment": "b394a6",
+      "GutterBackground": "ffeef5",
+      "Autocomplete": "d9a3bc"
+    }
+  }
+}

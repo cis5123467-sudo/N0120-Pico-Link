@@ -1,0 +1,264 @@
+diff --git a/apps/apps_container_launch_on_boarding.cpp b/apps/apps_container_launch_on_boarding.cpp
+index b7f0fb7..6ee7128 100644
+--- a/apps/apps_container_launch_on_boarding.cpp
++++ b/apps/apps_container_launch_on_boarding.cpp
+@@ -1,4 +1,12 @@
+ #include "apps_container.h"
++#include "on_boarding/numai_first_launch.h"
++
++#ifdef PLATFORM_DEVICE
++namespace OnBoarding {
++alignas(4) const uint32_t numaiOnboardingMarker
++    __attribute__((section(".rodata.numai_onboarding"))) = UINT32_MAX;
++}
++#endif
+ 
+ Escher::App::Snapshot* AppsContainer::initialAppSnapshot() {
+ #if EPSILON_GETOPT
+@@ -6,5 +14,5 @@ Escher::App::Snapshot* AppsContainer::initialAppSnapshot() {
+     return m_initialAppSnapshot;
+   }
+ #endif
+-  return onBoardingAppSnapshot();
++  return OnBoarding::firstLaunch() ? onBoardingAppSnapshot() : homeAppSnapshot();
+ }
+diff --git a/apps/home/controller.cpp b/apps/home/controller.cpp
+index bd4d77e..000c0ba 100644
+--- a/apps/home/controller.cpp
++++ b/apps/home/controller.cpp
+@@ -1,3 +1,5 @@
++#include <string.h>
++
+ #include "controller.h"
+ 
+ #include <apps/apps_container.h>
+@@ -190,11 +192,23 @@ void Controller::switchToSelectedApp() {
+   if (appIdx < container->numberOfBuiltinApps()) {
+     ::App::Snapshot* selectedSnapshot =
+         container->appSnapshotAtIndex(PermutedAppSnapshotIndex(appIdx));
+-    if (appIsForbidden(selectedSnapshot->descriptor()->name())) {
++    I18n::Message appName = selectedSnapshot->descriptor()->name();
++    if (appIsForbidden(appName)) {
+       App::app()->displayWarning(forbiddenAppMessage());
+-    } else {
+-      container->switchToBuiltinApp(selectedSnapshot);
++      return;
++    }
++    if (appName == I18n::Message::CalculApp &&
++        !MathPreferences::SharedPreferences()->examMode().isActive()) {
++      for (Ion::ExternalApps::App app : Ion::ExternalApps::Apps(false)) {
++        const char* name = app.name();
++        if (name && strcmp(name, "NumAI") == 0 && app.entryPoint()) {
++          m_view.reload();
++          container->switchToExternalApp(app);
++          return;
++        }
++      }
+     }
++    container->switchToBuiltinApp(selectedSnapshot);
+   } else {
+     assert(MathPreferences::SharedPreferences()->examMode().ruleset() ==
+            ExamMode::Ruleset::Off);
+diff --git a/apps/on_boarding/app.cpp b/apps/on_boarding/app.cpp
+index c0419fc..475a803 100644
+--- a/apps/on_boarding/app.cpp
++++ b/apps/on_boarding/app.cpp
+@@ -13,6 +13,20 @@ App* App::Snapshot::unpack(Container* container) {
+ }
+ 
+ constexpr static App::Descriptor sDescriptor;
++constexpr static I18n::Message k_welcome[] = {
++    I18n::Message::OnBoardingNumaiTitle,
++    I18n::Message::OnBoardingNumaiTile,
++    I18n::Message::OnBoardingNumaiInstall,
++    I18n::Message::OnBoardingNumaiKeys,
++};
++constexpr static KDColor k_welcomeColors[] = {KDColorBlack, KDColorBlack, KDColorBlack, KDColorBlack};
++
++static bool continueToSetup(Ion::Events::Event event) {
++  if (event != Ion::Events::OK && event != Ion::Events::EXE &&
++      event != Ion::Events::Back) return false;
++  Escher::App::app()->modalViewController()->dismissModal();
++  return true;
++}
+ 
+ const App::Descriptor* App::Snapshot::descriptor() const {
+   return &sDescriptor;
+@@ -20,6 +34,8 @@ const App::Descriptor* App::Snapshot::descriptor() const {
+ 
+ App::App(Snapshot* snapshot)
+     : ::App(snapshot, &m_localizationController),
++      m_welcome(k_welcome, k_welcomeColors, sizeof(k_welcome) / sizeof(*k_welcome),
++                continueToSetup),
+       m_localizationController(&m_modalViewController,
+                                LocalizationController::Mode::Language) {}
+ 
+@@ -31,6 +47,8 @@ void App::willBecomeInactive() {
+ 
+ void App::didBecomeActive(Window* window) {
+   ::App::didBecomeActive(window);
++  displayModalViewController(&m_welcome, KDGlyph::k_alignCenter,
++                             KDGlyph::k_alignCenter);
+   // Disable spinner
+   Ion::Events::setSpinner(false);
+   if (MathPreferences::SharedPreferences()->examMode().color() ==
+diff --git a/apps/on_boarding/app.h b/apps/on_boarding/app.h
+index a5b5a43..55a6e99 100644
+--- a/apps/on_boarding/app.h
++++ b/apps/on_boarding/app.h
+@@ -3,6 +3,8 @@
+ 
+ #include <escher/app.h>
+ 
++#include <apps/shared/prompt_controller.h>
++
+ #include "localization_controller.h"
+ 
+ namespace OnBoarding {
+@@ -20,7 +22,7 @@ class App : public Escher::App {
+ 
+  private:
+   App(Snapshot* snapshot);
+-  void reinitOnBoarding();
++  Shared::PromptController m_welcome;
+   LocalizationController m_localizationController;
+ };
+ 
+diff --git a/apps/on_boarding/i18n/base.de.i18n b/apps/on_boarding/i18n/base.de.i18n
+index d0e9992..57bd667 100644
+--- a/apps/on_boarding/i18n/base.de.i18n
++++ b/apps/on_boarding/i18n/base.de.i18n
+@@ -11,3 +11,7 @@ BetaVersionMessage4 = ""
+ BetaVersionMessage5 = "Bitte senden Sie Feedback an"
+ BetaVersionMessage6 = "contact@numworks.com"
+ Skip = "Überspringen"
++OnBoardingNumaiTitle = "Welcome to NumAI OS"
++OnBoardingNumaiTile = "The Calculation tile opens NumAI."
++OnBoardingNumaiInstall = "Install the NumAI app separately."
++OnBoardingNumaiKeys = "TOOLBOX opens courses. VAR opens CAS."
+diff --git a/apps/on_boarding/i18n/base.en.i18n b/apps/on_boarding/i18n/base.en.i18n
+index b923a32..1cd04d6 100644
+--- a/apps/on_boarding/i18n/base.en.i18n
++++ b/apps/on_boarding/i18n/base.en.i18n
+@@ -11,3 +11,7 @@ BetaVersionMessage4 = ""
+ BetaVersionMessage5 = "Please send any feedback to"
+ BetaVersionMessage6 = "contact@numworks.com"
+ Skip = "Skip"
++OnBoardingNumaiTitle = "Welcome to NumAI OS"
++OnBoardingNumaiTile = "The Calculation tile opens NumAI."
++OnBoardingNumaiInstall = "Install the NumAI app separately."
++OnBoardingNumaiKeys = "TOOLBOX opens courses. VAR opens CAS."
+diff --git a/apps/on_boarding/i18n/base.es.i18n b/apps/on_boarding/i18n/base.es.i18n
+index 45291d1..296096f 100644
+--- a/apps/on_boarding/i18n/base.es.i18n
++++ b/apps/on_boarding/i18n/base.es.i18n
+@@ -11,3 +11,7 @@ BetaVersionMessage4 = ""
+ BetaVersionMessage5 = "Please send any feedback to"
+ BetaVersionMessage6 = "contact@numworks.com"
+ Skip = "Saltar"
++OnBoardingNumaiTitle = "Welcome to NumAI OS"
++OnBoardingNumaiTile = "The Calculation tile opens NumAI."
++OnBoardingNumaiInstall = "Install the NumAI app separately."
++OnBoardingNumaiKeys = "TOOLBOX opens courses. VAR opens CAS."
+diff --git a/apps/on_boarding/i18n/base.fr.i18n b/apps/on_boarding/i18n/base.fr.i18n
+index 6f25f93..238a18c 100644
+--- a/apps/on_boarding/i18n/base.fr.i18n
++++ b/apps/on_boarding/i18n/base.fr.i18n
+@@ -11,3 +11,7 @@ BetaVersionMessage4 = "Vous pouvez nous écrire pour nous"
+ BetaVersionMessage5 = "faire part de vos retours à"
+ BetaVersionMessage6 = "contact@numworks.fr"
+ Skip = "Passer"
++OnBoardingNumaiTitle = "Bienvenue sur NumAI OS"
++OnBoardingNumaiTile = "La tuile Calculs ouvre NumAI."
++OnBoardingNumaiInstall = "Installez l'application NumAI à part."
++OnBoardingNumaiKeys = "Boîte à outils : cours. VAR : CAS."
+diff --git a/apps/on_boarding/i18n/base.it.i18n b/apps/on_boarding/i18n/base.it.i18n
+index 90da919..412bf97 100644
+--- a/apps/on_boarding/i18n/base.it.i18n
++++ b/apps/on_boarding/i18n/base.it.i18n
+@@ -11,3 +11,7 @@ BetaVersionMessage4 = "Per comunicarci un riscontro"
+ BetaVersionMessage5 = "potete scriverci a"
+ BetaVersionMessage6 = "contatto@numworks.it"
+ Skip = "Saltare"
++OnBoardingNumaiTitle = "Welcome to NumAI OS"
++OnBoardingNumaiTile = "The Calculation tile opens NumAI."
++OnBoardingNumaiInstall = "Install the NumAI app separately."
++OnBoardingNumaiKeys = "TOOLBOX opens courses. VAR opens CAS."
+diff --git a/apps/on_boarding/i18n/base.nl.i18n b/apps/on_boarding/i18n/base.nl.i18n
+index 7d9ce05..b7a6643 100644
+--- a/apps/on_boarding/i18n/base.nl.i18n
++++ b/apps/on_boarding/i18n/base.nl.i18n
+@@ -11,3 +11,7 @@ BetaVersionMessage4 = ""
+ BetaVersionMessage5 = "Feedback kun je sturen naar"
+ BetaVersionMessage6 = "contact@numworks.nl"
+ Skip = "Verdergaan"
++OnBoardingNumaiTitle = "Welcome to NumAI OS"
++OnBoardingNumaiTile = "The Calculation tile opens NumAI."
++OnBoardingNumaiInstall = "Install the NumAI app separately."
++OnBoardingNumaiKeys = "TOOLBOX opens courses. VAR opens CAS."
+diff --git a/apps/on_boarding/i18n/base.pt.i18n b/apps/on_boarding/i18n/base.pt.i18n
+index d0f0d8a..05e5e41 100644
+--- a/apps/on_boarding/i18n/base.pt.i18n
++++ b/apps/on_boarding/i18n/base.pt.i18n
+@@ -11,3 +11,7 @@ BetaVersionMessage4 = ""
+ BetaVersionMessage5 = "Por favor envie-nos o seu feedback para"
+ BetaVersionMessage6 = "contacto@numworks.pt"
+ Skip = "Saltar"
++OnBoardingNumaiTitle = "Welcome to NumAI OS"
++OnBoardingNumaiTile = "The Calculation tile opens NumAI."
++OnBoardingNumaiInstall = "Install the NumAI app separately."
++OnBoardingNumaiKeys = "TOOLBOX opens courses. VAR opens CAS."
+diff --git a/apps/on_boarding/localization_controller.cpp b/apps/on_boarding/localization_controller.cpp
+index 8ce80ca..57dcc11 100644
+--- a/apps/on_boarding/localization_controller.cpp
++++ b/apps/on_boarding/localization_controller.cpp
+@@ -1,4 +1,5 @@
+ #include "localization_controller.h"
++#include "numai_first_launch.h"
+ 
+ #include <apps/apps_container.h>
+ #include <apps/global_preferences.h>
+@@ -25,6 +26,7 @@ bool LocalizationController::handleEvent(Ion::Events::Event event) {
+       viewWillAppear();
+     } else {
+       assert(mode() == Mode::Country);
++      finishFirstLaunch();
+       AppsContainer* appsContainer = AppsContainer::sharedAppsContainer();
+       if (appsContainer->promptController()) {
+         App::app()->displayModalViewController(
+diff --git a/apps/on_boarding/numai_first_launch.h b/apps/on_boarding/numai_first_launch.h
+new file mode 100644
+index 0000000..afdc287
+--- /dev/null
++++ b/apps/on_boarding/numai_first_launch.h
+@@ -0,0 +1,30 @@
++#pragma once
++
++#include <stdint.h>
++
++#ifdef PLATFORM_DEVICE
++#include "../../ion/src/device/shared/drivers/flash_write_with_interruptions.h"
++#endif
++
++namespace OnBoarding {
++
++#ifdef PLATFORM_DEVICE
++// Reserve a word in this userland image. Completing onboarding only clears
++// bits in that word. Installing a new image resets it without touching settings.
++extern const uint32_t numaiOnboardingMarker;
++
++inline bool firstLaunch() {
++  return *static_cast<const volatile uint32_t*>(&numaiOnboardingMarker) != 0;
++}
++inline void finishFirstLaunch() {
++  uint32_t completed = 0;
++  Ion::Device::Flash::WriteMemoryWithInterruptions(
++      reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(&numaiOnboardingMarker)),
++      reinterpret_cast<const uint8_t*>(&completed), sizeof(completed), true);
++}
++#else
++inline bool firstLaunch() { return true; }
++inline void finishFirstLaunch() {}
++#endif
++
++}  // namespace OnBoarding

@@ -1,0 +1,60 @@
+--- a/shared/ion/epsilon.device.userland.mak
++++ b/shared/ion/epsilon.device.userland.mak
+@@ -45,6 +45,7 @@
+   userland_header.cpp \
+ ) \
+ $(addprefix device/shared/, \
++  usb/pico_link.cpp \
+   boot/rt0.cpp \
+   boot/rt0_no_init_array.cpp:-test \
+   boot/rt0_init_array.cpp:+test \
+--- a/shared/ion/src/device/userland/boot/isr.cpp
++++ b/shared/ion/src/device/userland/boot/isr.cpp
+@@ -1,6 +1,7 @@
+ #include "isr.h"
+ 
+ #include <userland/drivers/display.h>
++#include <shared/usb/pico_link.h>
+ 
+ extern "C" {
+ extern const void* _process_stack_start;
+@@ -11,4 +12,7 @@
+     __attribute__((section(".isr_vector_table"), used)) = {
+         reinterpret_cast<ISR>(&_process_stack_start),  // Stack start
+         start,                                         // Reset service routine,
+-        reinterpret_cast<ISR>(Ion::Display::drawString)};
++        reinterpret_cast<ISR>(Ion::Display::drawString),
++        reinterpret_cast<ISR>(PICO_LINK_MAGIC),
++        reinterpret_cast<ISR>(~PICO_LINK_MAGIC),
++        reinterpret_cast<ISR>(picoLinkCall)};
+--- a/shared/ion/src/device/shared/usb/stack/endpoint0_otg.cpp
++++ b/shared/ion/src/device/shared/usb/stack/endpoint0_otg.cpp
+@@ -89,6 +89,11 @@
+   };
+ 
+   m_request = SetupPacket(m_largeBuffer);
++  if (m_request.recipientType() != SetupPacket::RecipientType::Device &&
++      m_request.recipientType() != SetupPacket::RecipientType::Interface) {
++    stallTransaction();
++    return;
++  }
+   uint16_t maxBufferLength = std::min(m_request.wLength(), MaxTransferSize);
+ 
+   // Forward the request to the request recipient
+--- a/epsilon/apps/apps_container.cpp
++++ b/epsilon/apps/apps_container.cpp
+@@ -231,7 +231,14 @@
+   return false;
+ }
+ 
++#if PLATFORM_DEVICE
++#include <ion/src/device/shared/usb/pico_link.h>
++#endif
++
+ void AppsContainer::switchToBuiltinApp(App::Snapshot* snapshot) {
++#if PLATFORM_DEVICE
++  picoLinkCall(PicoLinkClose, 0);
++#endif
+   if (activeApp() && snapshot != activeApp()->snapshot()) {
+     resetShiftAlphaStatus();
+   }

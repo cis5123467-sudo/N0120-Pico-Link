@@ -1,0 +1,27 @@
+output/
+/build/artifacts/
+ion/src/simulator/android/.gradle/
+.gradle/
+.venv/
+__pycache__
+node_modules/
+.cache/
+/compile_commands.json
+.clangd
+.DS_Store
+*compare_crc_output/
+*screenshots_each_step/
+.vscode/
+.devcontainer/
+ion/src/simulator/ios/GoogleAnalyticsServices/
+ion/src/device/epsilon-core
+CLAUDE.local.md
+zperso/
+themes/output/
+themes/themes/test/
+themes/themes/test.json
+release/
+
+# Local tooling and packaged firmware
+/local/
+/releases/
