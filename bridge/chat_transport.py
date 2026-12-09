@@ -52,7 +52,7 @@ def math_text(source):
         return (math_text(source[pos+1:end-1]), end) if depth == 0 else None
 
     def operand(value):
-        return value if re.fullmatch(r"[A-Za-z0-9.]+", value) else f"[{value}]"
+        return value if re.fullmatch(r"[A-Za-z]|[0-9]+", value) else f"[{value}]"
 
     out = []
     pos = 0
@@ -105,14 +105,17 @@ def bracket_roots(text):
     return "".join(out)
 
 
-def display_math(text):
+def display_math(text, mark=False):
     # Strip Markdown emphasis at word boundaries without stripping exponent operators.
     text = re.sub(r"(?<!\w)\*\*(\S(?:[^\n]*?\S)?)\*\*(?!\w)", r"\1", text)
     text = MATH_SPAN.sub(
-        lambda match: math_text(next(value for value in match.groups() if value is not None)),
+        lambda match: ("\x1d" if mark else "") +
+        math_text(next(value for value in match.groups() if value is not None)) +
+        ("\x1e" if mark else ""),
         text,
     )
     text = re.sub(r"(?<=[\w)])\*\*(?=\s*[-+(\w])", "^", text)
+    text = re.sub(r"([\^_])\(([^()\n]*)\)", r"\1[\2]", text)
     text = bracket_roots(text)
     # Plain inline fractions such as 3/4 or (x+1)/2.
     operand = r"(?:\([^()\n]+\)|\d+(?:\.\d+)?|[a-zA-Z])"
@@ -123,7 +126,7 @@ def display_math(text):
     for plain, symbol in (("<=", "≤"), (">=", "≥"), ("!=", "≠"), ("+/-", "±")):
         text = text.replace(plain, symbol)
     text = re.sub(r"\bpi\b", "π", text)
-    supported = "√×÷π≤≥≠±"
+    supported = "√×÷π≤≥≠±" + ("\x1d\x1e" if mark else "")
     return "".join(c if c in supported else display(c) for c in text)
 
 
@@ -196,9 +199,9 @@ def encode(command, status, result):
         messages = result["messages"]
         text = str(messages[0]["id"] if messages else 0) + "\n"
         text += "\n\n".join(("You" if m["role"] == "user" else "Assistant") + "\n" +
-                             clip_bytes((display_math if m["role"] == "assistant" else display)(m["text"]), 900) for m in messages)
+                             clip_bytes(display_math(m["text"], mark=True) if m["role"] == "assistant" else display(m["text"]), 900) for m in messages)
     elif command == b"S":
-        text = clip_bytes(display_math(result["reply"]), 3400)
+        text = clip_bytes(display_math(result["reply"], mark=True), 3400)
     else:
         text = result["id"]
     return ("+" + text).encode()

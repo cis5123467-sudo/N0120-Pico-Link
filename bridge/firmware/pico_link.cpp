@@ -232,15 +232,32 @@ static PicoDevice* s_device = nullptr;
 static bool s_usbActive = false;
 static bool s_background = false;
 
+constexpr unsigned kLogCapacity = 24;
+static uint32_t s_log[kLogCapacity];
+static unsigned s_logNext, s_logCount, s_logRevision;
+static bool s_recovering;
+static char s_clipboard[183];
+static unsigned s_clipboardLength;
+static bool s_clipboardReady;
+
+void record(PicoLogEvent event) {
+  s_log[s_logNext] = (uint32_t(Ion::Timing::millis() / 1000) << 3) | event;
+  ++s_logRevision;
+  s_logNext = (s_logNext + 1) % kLogCapacity;
+  if (s_logCount < kLogCapacity) ++s_logCount;
+}
+
 void close(bool reenable = true) {
   if (!s_device) return;
   if (s_usbActive) {
+    record(PicoLogDisconnect);
     Ion::USB::disable();
   }
   s_device->clearWifi();
   s_device->~PicoDevice();
   s_device = nullptr;
   s_usbActive = false;
+  s_recovering = false;
   s_background = false;
   if (reenable && Ion::USB::isPlugged()) {
     Ion::Timing::msleep(25);
@@ -250,6 +267,13 @@ void close(bool reenable = true) {
 
 }  // namespace
 }  // namespace Ion::Device::USB
+
+const char* picoLinkTakeClipboard() {
+  using namespace Ion::Device::USB;
+  if (!s_clipboardReady) return nullptr;
+  s_clipboardReady = false;
+  return s_clipboard;
+}
 
 uint32_t picoLinkStartBackground() {
   using namespace Ion::Device::USB;
@@ -311,6 +335,25 @@ extern "C" uint32_t picoLinkCall(uint32_t operation, uint32_t nonce) {
     close();
     return PicoLinkClosed;
   }
+  if (operation == PicoLinkLogCount) return 0x80000000u | ((s_logRevision & 0x7fffff) << 8) | s_logCount;
+  if (operation == PicoLinkLogEntry)
+    return nonce < s_logCount
+        ? s_log[(s_logNext + kLogCapacity - 1 - nonce) % kLogCapacity] : 0;
+  if (operation == PicoLinkClipboardReset) {
+    s_clipboardLength = 0;
+    s_clipboardReady = false;
+    return 1;
+  }
+  if (operation == PicoLinkClipboardAppend) {
+    if (nonce < 32 || nonce > 255 || s_clipboardLength >= sizeof(s_clipboard)-1) return 0;
+    s_clipboard[s_clipboardLength++] = char(nonce);
+    return 1;
+  }
+  if (operation == PicoLinkClipboardCommit) {
+    s_clipboard[s_clipboardLength] = 0;
+    s_clipboardReady = s_clipboardLength != 0;
+    return s_clipboardReady;
+  }
   if (operation == PicoLinkReadWifiIndicator) return 0x100 | picoLinkIndicator();
   if (operation == PicoLinkSharedHeader) return PICO_LINK_MAGIC;
   if (operation == PicoLinkDrawHeader) {
@@ -339,7 +382,11 @@ extern "C" uint32_t picoLinkCall(uint32_t operation, uint32_t nonce) {
     Ion::USB::clearEnumerationInterrupt();
     Ion::USB::enable();
     s_usbActive = true;
-  } else if (!plugged && s_usbActive) {
+    if (!s_recovering) record(PicoLogConnect);
+    s_recovering = false;
+  } else if (!plugged && (s_usbActive || s_recovering)) {
+    record(PicoLogDisconnect);
+    s_recovering = false;
     Ion::USB::disable();
     s_device->mailbox = PicoMailbox();
     s_device->clearWifi();
@@ -352,6 +399,8 @@ extern "C" uint32_t picoLinkCall(uint32_t operation, uint32_t nonce) {
   if (operation == PicoLinkRecoverUnreadChat) {
     if (!s_usbActive || s_background || s_device->action != 3 ||
         s_device->chatRead) return 0;
+    record(PicoLogRecovery);
+    s_recovering = true;
     // Reuse the normal USB startup sequence on the next poll. Keep the
     // mailbox and generation so the relay can fetch the original request.
     Ion::USB::disable();

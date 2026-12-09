@@ -46,3 +46,19 @@ The configured API key, device token, TLS private key, chat database, logs, buil
 ## Credits
 
 Inspired by [elaralia/N0120-Claude](https://github.com/elaralia/N0120-Claude), particularly its Pico bridge concept. The base OS is [NumAI OS](https://github.com/cis5123467-sudo/numai-os), which builds on NumWorks Epsilon and Salty-OS. This project also draws on the Tel Aviv OS work. The bundled firmware source retains upstream attribution and licence notices.
+
+### Maths view and connection log
+
+In CalcGPT, press **OK** to browse maths lines on the current transcript page.
+Use **Up/Down** to select a line and **OK** to open it. The enlarged view draws
+fractions, radicals and indices from CalcGPT's bracketed notation. Use the arrows
+to pan a large expression, **OK** to insert it into your draft, or **Shift+VAR**
+to transfer it to Epsilon's clipboard when you exit CalcGPT. Paste it into a
+compatible app with **Shift+Toolbox**. When the draft has template blanks,
+**OK** continues to move between the blanks and **Shift+OK** opens the maths browser.
+Use the relay from the same release for individual formula selection.
+
+In Pico Link, press **VAR** to open the connection log, **Up/Down** to scroll
+and **Back** to close. It shows the last 24 USB events, newest first, with
+elapsed time since boot. The log resets on reboot and holds only timestamps
+and event types.

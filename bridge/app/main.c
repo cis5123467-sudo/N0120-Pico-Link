@@ -1,4 +1,5 @@
 #include <eadk.h>
+#include <stdio.h>
 #include "pico_link.h"
 #include "action_keys.h"
 
@@ -29,7 +30,7 @@ static void text(const char *value, uint16_t x, uint16_t y, bool large,
     eadk_display_draw_string(value, (eadk_point_t){x, y}, large, foreground, background);
 }
 
-static void draw(uint32_t state, uint32_t nonce, bool shared_header) {
+static void draw(uint32_t state, uint32_t nonce, bool shared_header, bool log_available) {
     const eadk_color_t blue = 0x1254;
     const eadk_color_t paper = 0xffdf;
     uint16_t top = shared_header ? 18 : 0;
@@ -54,8 +55,27 @@ static void draw(uint32_t state, uint32_t nonce, bool shared_header) {
         }
         text(line, 15, 91, true, blue, paper);
     }
-    text(state == PicoLinkClosed ? "Back  Close" : "OK  Ping      Back  Close",
+    text(state == PicoLinkClosed ? "Back  Close" : log_available ? "OK Ping   VAR Log   Back Close" : "OK Ping   Back Close",
          15, 216, false, eadk_color_black, paper);
+}
+
+static void draw_log(LinkCall call, unsigned offset) {
+    eadk_display_push_rect_uniform((eadk_rect_t){0,29,320,211},eadk_color_white);
+    text("Connection log (since boot)",10,33,false,eadk_color_black,eadk_color_white);
+    unsigned count=call(PicoLinkLogCount,0)&255;
+    if(!count) text("No events yet",10,65,false,eadk_color_black,eadk_color_white);
+    for(unsigned i=offset;i<count && i<offset+8;i++) {
+        uint32_t entry=call(PicoLinkLogEntry,i);
+        unsigned seconds=entry>>3;
+        unsigned event=entry&7;
+        const char *label=event==PicoLogConnect?"USB started":
+            event==PicoLogDisconnect?"USB disconnected":"USB recovery";
+        char line[44];
+        snprintf(line,sizeof(line),"%lu:%02u:%02u  %s",
+                 (unsigned long)(seconds/3600),seconds/60%60,seconds%60,label);
+        text(line,10,55+(i-offset)*19,false,eadk_color_black,eadk_color_white);
+    }
+    text("Up/Down Scroll    Back Close",10,216,false,eadk_color_black,eadk_color_white);
 }
 
 int main(void) {
@@ -65,8 +85,13 @@ int main(void) {
     bool owns_link = state != PicoLinkClosed;
     uint32_t nonce = 0;
     bool shared_header = owns_link && call(PicoLinkSharedHeader, 0) == PICO_LINK_MAGIC;
+    bool log_available=owns_link && (call(PicoLinkLogCount,0)&0x80000000u);
+    bool log_open=false;
+    unsigned log_offset=0;
+    uint32_t last_revision=0;
+    eadk_keyboard_state_t previous=0;
     uint64_t last_header = 0;
-    draw(state, nonce, shared_header);
+    draw(state, nonce, shared_header, log_available);
     while (true) {
         uint64_t now = eadk_timing_millis();
         if (shared_header && (last_header == 0 || now - last_header >= 500)) {
@@ -74,6 +99,28 @@ int main(void) {
             last_header = now;
         }
         eadk_keyboard_state_t keys = sample_actions(eadk_keyboard_scan());
+        eadk_keyboard_state_t edges=keys & ~previous;
+        previous=keys;
+        if(log_available && (eadk_keyboard_key_down(edges,eadk_key_var) ||
+           (log_open && eadk_keyboard_key_down(keys,eadk_key_back)))) {
+            log_open=!log_open;
+            log_offset=0;
+            if(log_open) draw_log(call,0);
+            else draw(state,nonce,shared_header,log_available);
+            continue;
+        }
+        if(log_open && !eadk_keyboard_key_down(keys,eadk_key_home)) {
+            call(PicoLinkPoll,0);
+            uint32_t revision=call(PicoLinkLogCount,0);
+            unsigned count=revision&255;
+            unsigned old=log_offset;
+            if(eadk_keyboard_key_down(edges,eadk_key_up) && log_offset) log_offset--;
+            if(eadk_keyboard_key_down(edges,eadk_key_down) && log_offset+8<count) log_offset++;
+            if(old!=log_offset || last_revision!=revision) draw_log(call,log_offset);
+            last_revision=revision;
+            eadk_timing_usleep(1000);
+            continue;
+        }
         if (eadk_keyboard_key_down(keys, eadk_key_back) ||
             eadk_keyboard_key_down(keys, eadk_key_home)) {
             break;
@@ -90,7 +137,7 @@ int main(void) {
             }
             if (next != state) {
                 state = next;
-                draw(state, nonce, shared_header);
+                draw(state, nonce, shared_header, log_available);
             }
         }
         eadk_timing_usleep(250);

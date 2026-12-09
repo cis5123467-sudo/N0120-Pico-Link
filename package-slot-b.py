@@ -26,7 +26,7 @@ for addr,app,name in [(flash,'pico-link',b'Pico Link\0'),(flash+65536,'manage-wi
  assert data[32:].startswith(name) and data[:8]==struct.pack('<II',0xdec0beba,2) and len(data)<=65536
  regions[addr]=data.ljust(65536,b'\xff')
 regions[0x905c0000]=r3[0x905b0000]
-p=o/'N0120-Pico-Link-v0.1.6-slot-b.dfu'
-p.write_bytes(m['pack_elements'](b''.join(struct.pack('<II',a,len(d))+d for a,d in regions.items()),b'N0120 Pico Link v0.1.6 Slot B',len(regions)))
+p=o/'N0120-Pico-Link-v0.1.7-slot-b.dfu'
+p.write_bytes(m['pack_elements'](b''.join(struct.pack('<II',a,len(d))+d for a,d in regions.items()),b'N0120 Pico Link v0.1.7 Slot B',len(regions)))
 assert read(p)==regions
 print('Verified',p.name)

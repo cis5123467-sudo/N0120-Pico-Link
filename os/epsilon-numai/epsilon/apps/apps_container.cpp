@@ -351,6 +351,8 @@ void AppsContainer::switchToExternalApp(Ion::ExternalApps::App app) {
   Pool::sharedPool.init();
 #if PLATFORM_DEVICE
   if (usesPico) {
+    if (const char* expression = picoLinkTakeClipboard())
+      Escher::Clipboard::SharedClipboard()->storeText(expression);
     picoLinkCall(PicoLinkClose, 1);
     m_picoProbeDeadline = Ion::Timing::millis() + 6000;
   }

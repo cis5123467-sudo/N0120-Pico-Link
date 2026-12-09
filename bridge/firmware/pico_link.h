@@ -12,6 +12,8 @@ enum PicoLinkOperation {
   PicoWifiReset, PicoWifiAppend, PicoWifiSubmit, PicoWifiLength, PicoWifiRead,
   PicoLinkSharedHeader, PicoLinkDrawHeader, PicoLinkReadWifiIndicator,
   PicoLinkRecoverUnreadChat,
+  PicoLinkLogCount, PicoLinkLogEntry,
+  PicoLinkClipboardReset, PicoLinkClipboardAppend, PicoLinkClipboardCommit,
 };
 
 enum PicoWifiIndicator {
@@ -29,7 +31,10 @@ enum PicoLinkState {
   PicoLinkReply,
 };
 
+enum PicoLogEvent { PicoLogConnect=1, PicoLogDisconnect, PicoLogRecovery };
+
 #ifdef __cplusplus
+const char* picoLinkTakeClipboard();
 uint32_t picoLinkStartBackground();
 uint32_t picoLinkUpdateBackground();
 bool picoLinkBackgroundActive();

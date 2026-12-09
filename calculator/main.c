@@ -5,6 +5,7 @@
 #include "pico_link.h"
 #include "action_keys.h"
 #include "prompts.h"
+#include "math_view.h"
 
 const char eadk_app_name[] __attribute__((section(".rodata.eadk_app_name"))) = "CalcGPT";
 const uint32_t eadk_api_level __attribute__((section(".rodata.eadk_api_level"))) = 2;
@@ -53,7 +54,7 @@ static void refresh_modifiers(void) {
     }
 }
 
-enum { Placeholder=31, MenuEventBase=256 };
+enum { Placeholder=31, OpenMaths=255, MenuEventBase=256 };
 static size_t cursor;
 static bool editor_active;
 static int menu=-1;
@@ -211,6 +212,7 @@ static eadk_event_t key(void) {
         unsigned mode=modifiers();
         eadk_event_t event=filter_action_event(eadk_event_get(&timeout));
         if (editor_active) {
+            if (mode==1 && event==eadk_event_ok) return OpenMaths;
             draw_composer();
             const eadk_event_t digits[]={eadk_event_one,eadk_event_two,eadk_event_three,
                 eadk_event_four,eadk_event_five,eadk_event_six,eadk_event_seven,
@@ -300,7 +302,7 @@ static size_t transcript_line(const char *p) {
     while (p[n] && p[n]!='\n' && columns<39) {
         if (p[n]==' ') space=n;
         do { n++; } while (continuation(p[n]));
-        columns++;
+        if (p[n-1]!=29 && p[n-1]!=30) columns++;
     }
     return columns==39 && p[n] && p[n]!='\n' && space ? space : n;
 }
@@ -355,9 +357,12 @@ static void draw(const char *notice) {
     for (const char *p=transcript; *p && visible<ChatRows; row++) {
         size_t n=transcript_line(p);
         char line[157];
-        memcpy(line,p,n);
-        line[n]=0;
+        size_t bytes=0;
+        for(size_t i=0;i<n && bytes+1<sizeof(line);i++)
+            if(p[i]!=29 && p[i]!=30) line[bytes++]=p[i];
+        line[bytes]=0;
         p=next_line(p,n);
+        n=bytes;
         bool user_label=strcmp(line,"You")==0;
         bool assistant_label=strcmp(line,"Assistant")==0;
         if (user_label || assistant_label) user_message=user_label;
@@ -391,7 +396,7 @@ static void draw(const char *notice) {
         }
     }
     draw_composer();
-    text("EXE Send  VAR Chats  Shift+1-6 Tools",10,219);
+    text("EXE Send   VAR Chats   OK Maths",10,219);
 }
 
 static void draw_composer(void) {
@@ -444,6 +449,139 @@ static char keyboard(void) {
             case eadk_event_shift: layout=(layout+1)%3; cursor=0; break;
             case eadk_event_ok: case eadk_event_exe: return keys[cursor];
             case eadk_event_back: case eadk_event_toolbox: return 0;
+        }
+    }
+}
+
+static bool equation_line(MathSpan line) {
+    if (!line.size) return false;
+    for (size_t i=0;i<line.size;i++) {
+        char c=line.text[i];
+        if (c=='=' || c=='^' || c=='_' || c=='/' ||
+            (line.size-i>=3 && !memcmp(line.text+i,"√",3))) return true;
+    }
+    return false;
+}
+
+static bool equation_at(unsigned target, MathSpan *expression) {
+    bool assistant=false, marked=false;
+    for (const char *p=transcript;*p;) {
+        const char *end=strchr(p,'\n');
+        size_t n=end?(size_t)(end-p):strlen(p);
+        if (!marked && n==3 && !memcmp(p,"You",3)) assistant=false;
+        else if (!marked && n==9 && !memcmp(p,"Assistant",9)) assistant=true;
+        if (assistant && *p==29) {
+            const char *finish=strchr(p+1,30);
+            if(!finish) return false;
+            if(finish>p+1 && target--==0) {
+                *expression=(MathSpan){p+1,finish-p-1};
+                return true;
+            }
+            p=finish+1;
+            marked=true;
+            continue;
+        }
+        if (assistant && !marked && !memchr(p,29,n) &&
+            equation_line((MathSpan){p,n}) && target--==0) {
+            *expression=(MathSpan){p,n};
+            return true;
+        }
+        const char *start=assistant?memchr(p,29,n):NULL;
+        if(start) {p=start;continue;}
+        marked=false;
+        p+=n+(end!=NULL);
+    }
+    return false;
+}
+
+static void formula_glyph(const char *value,int x,int baseline,bool large) {
+    int y=baseline-(large?18:12);
+    if(x<8 || x+(large?10:7)>312 || y<46 || y+(large?22:16)>209) return;
+    eadk_display_draw_string(value,(eadk_point_t){x,y},large,eadk_color_black,eadk_color_white);
+}
+
+static void formula_rule(int x,int y,int width) {
+    if(y<46 || y>=209 || x>=312 || x+width<=8) return;
+    int end=x+width>312?312:x+width;
+    if(x<8) x=8;
+    eadk_display_push_rect_uniform((eadk_rect_t){x,y,end-x,1},eadk_color_black);
+}
+
+static bool editable_formula(MathSpan expression,char *out,size_t capacity,bool native) {
+    size_t n=0;
+    for(size_t i=0;i<expression.size;i++) {
+        char value[]={expression.text[i]=='\n'?' ':expression.text[i],0};
+        const char *part=value;
+        if(value[0]=='[') part="(";
+        if(value[0]==']') part=")";
+        if(expression.size-i>=3 && !memcmp(expression.text+i,"√",3)) {
+            part=native?"√":"sqrt";
+            i+=2;
+        }
+        size_t count=strlen(part);
+        if(n+count>=capacity) return false;
+        memcpy(out+n,part,count);
+        n+=count;
+    }
+    out[n]=0;
+    return n!=0;
+}
+
+static const char *browse_maths(void) {
+    unsigned selected=0;
+    MathSpan expression;
+    if(!equation_at(0,&expression)) return "No maths found on this page.";
+    bool opened=false;
+    int horizontal=0, vertical=0;
+    for(;;) {
+        clear();
+        if(opened) {
+            text("Equation",10,24);
+            MathBox bounds=math_layout(expression,0,0,true,NULL,NULL,0);
+            int x=bounds.width<304?(320-bounds.width)/2:8;
+            math_layout(expression,x-horizontal,48+bounds.above-vertical,true,
+                        formula_glyph,formula_rule,0);
+            text("OK Insert   Shift+VAR Copy   Back",10,217);
+            eadk_event_t event=key();
+            if(event==eadk_event_back) { opened=false; continue; }
+            if(event==eadk_event_left && horizontal>0) horizontal-=35;
+            if(event==eadk_event_right && horizontal+304<bounds.width) horizontal+=35;
+            if(event==eadk_event_up && vertical>0) vertical-=24;
+            if(event==eadk_event_down && vertical+157<bounds.above+bounds.below) vertical+=24;
+            if(event==eadk_event_ok || event==eadk_event_copy) {
+                char value[sizeof(draft)];
+                if(!editable_formula(expression,value,sizeof(value),event==eadk_event_copy))
+                    return "Expression is too long to copy.";
+                if(event==eadk_event_ok)
+                    return insert_text(value,false)?"Expression inserted.":"Draft is full.";
+                if(!link(PicoLinkClipboardReset,0)) return "Clipboard unavailable.";
+                for(const unsigned char *p=(const unsigned char *)value;*p;p++)
+                    if(!link(PicoLinkClipboardAppend,*p)) return "Clipboard unavailable.";
+                return link(PicoLinkClipboardCommit,0)
+                    ?"Copied. Paste after leaving CalcGPT.":"Clipboard unavailable.";
+            }
+        } else {
+            text("Select maths from this page",10,24);
+            unsigned top=selected>6?selected-6:0;
+            MathSpan item;
+            for(unsigned i=top;i<top+7 && equation_at(i,&item);i++) {
+                size_t n=transcript_line(item.text);
+                if(n>item.size) n=item.size;
+                if(n>156) n=156;
+                char row[157];
+                memcpy(row,item.text,n);
+                row[n]=0;
+                text(i==selected?">":" ",8,49+(i-top)*21);
+                text(row,21,49+(i-top)*21);
+            }
+            text("Up/Down Select   OK Open   Back",10,217);
+            eadk_event_t event=key();
+            if(event==eadk_event_back) return "";
+            if(event==eadk_event_up && selected) selected--;
+            if(event==eadk_event_down && equation_at(selected+1,&expression)) selected++;
+            if(event==eadk_event_ok && equation_at(selected,&expression)) {
+                opened=true; horizontal=vertical=0;
+            }
         }
     }
 }
@@ -503,8 +641,9 @@ int main(void) {
             move_cursor(-1);
         } else if (e==eadk_event_right && !message_id[0]) {
             move_cursor(1);
-        } else if (e==eadk_event_ok && !message_id[0]) {
-            next_blank();
+        } else if ((e==eadk_event_ok || e==OpenMaths) && !message_id[0]) {
+            if (e!=OpenMaths && strchr(draft,Placeholder)) next_blank();
+            else notice=browse_maths();
         } else if (e==eadk_event_up) {
             if(scroll) scroll--;
             else if(before>1 && chat[0] && !message_id[0]) load(before);
