@@ -8,6 +8,7 @@ class Window : public View {
  public:
   Window() : m_contentView(nullptr) {}
   void redraw(bool force = false);
+  void redrawRegion(KDRect region);
   void setContentView(View* contentView);
   void setAbsoluteFrame(KDRect frame) { m_frame = frame; }
 

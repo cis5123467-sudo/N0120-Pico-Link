@@ -1,13 +1,22 @@
 #include <eadk.h>
 #include <string.h>
 #include "pico_link.h"
+#include "pico_header.h"
 #include "action_keys.h"
 
+#ifndef PICO_LINK_UNIFIED
 const char eadk_app_name[] __attribute__((section(".rodata.eadk_app_name"))) = "Manage Wi-Fi";
 const uint32_t eadk_api_level __attribute__((section(".rodata.eadk_api_level"))) = 2;
+#endif
 extern const uint32_t _userland_trampoline_address[];
 
 typedef uint32_t (*Link)(uint32_t, uint32_t);
+static bool use_shared_header;
+static uint64_t next_header;
+
+static void update_shared_header(Link call) {
+  if (use_shared_header) refresh_pico_header(call,&next_header);
+}
 static void line(const char *text, unsigned y) {
   eadk_display_draw_string(text,(eadk_point_t){10,y},false,eadk_color_black,eadk_color_white);
 }
@@ -17,6 +26,7 @@ static unsigned wait_reply(Link call, unsigned seconds) {
   while (eadk_timing_millis()-start < seconds*1000u) {
     if (eadk_keyboard_key_down(sample_actions(eadk_keyboard_scan()),eadk_key_back)) return 0;
     unsigned n=call(PicoWifiLength,0);
+    update_shared_header(call);
     if(n) return n;
     eadk_timing_usleep(250);
   }
@@ -53,7 +63,15 @@ static eadk_event_t poll_key(Link call) {
   call(PicoLinkPoll,0);
   int32_t timeout=320;
   eadk_event_t event=filter_action_event(eadk_event_get(&timeout));
-  header(modifier_status());
+  unsigned status=modifier_status();
+  if (use_shared_header) {
+    static unsigned previous_status=256;
+    if (status!=previous_status) next_header=0;
+    previous_status=status;
+    update_shared_header(call);
+  } else {
+    header(status);
+  }
   return event;
 }
 
@@ -112,7 +130,8 @@ static void clear(void) {
       (eadk_rect_t){0,HeaderHeight,320,240-HeaderHeight},eadk_color_white);
 }
 
-enum { WifiDetails=4, WifiDisconnect=2, WifiPing=3, WifiUnavailable=252 };
+enum { WifiDetails=4, WifiDisconnect=2, WifiPing=3, WifiSavedList=5, WifiSave=6,
+       WifiSavedConnect=7, WifiForget=8, WifiUnavailable=252 };
 
 static bool submit_control(Link call, unsigned command) {
   return call(PicoWifiReset,0) && call(PicoWifiAppend,0) &&
@@ -126,6 +145,110 @@ static unsigned wifi_control(Link call, unsigned command) {
   call(PicoWifiReset,0);
   return result;
 }
+
+#ifdef PICO_LINK_UNIFIED
+static bool saved_request(Link call, unsigned command, const char *ssid) {
+  if (!call(PicoWifiReset,0) || !call(PicoWifiAppend,0) ||
+      !call(PicoWifiAppend,command)) return false;
+  for (;*ssid;ssid++) {
+    if (!call(PicoWifiAppend,(unsigned char)*ssid)) return false;
+  }
+  return call(PicoWifiSubmit,2)!=0;
+}
+
+static void saved_networks(Link call) {
+  unsigned selected=0;
+  for (;;) {
+    clear();
+    line("Loading saved networks...",35);
+    unsigned length=saved_request(call,WifiSavedList,"")?wait_reply(call,10):0;
+    char names[8][33];
+    bool connected[8];
+    unsigned count=0;
+    bool loaded=length && call(PicoWifiRead,0)==1;
+    if (loaded) {
+      unsigned index=1;
+      while (index<length && count<8) {
+        connected[count]=call(PicoWifiRead,index++)==1;
+        unsigned size=0;
+        for (; index<length; index++) {
+          unsigned byte=call(PicoWifiRead,index);
+          if (!byte) break;
+          if (size<32) names[count][size++]=(char)byte;
+        }
+        if (index>=length || !size) break;
+        names[count++][size]=0;
+        index++;
+      }
+    }
+    call(PicoWifiReset,0);
+    if (!count) {
+      clear();
+      line(loaded?"No saved networks":"Saved networks unavailable",35);
+      line("Back  Return",214);
+      while (key(call)!=eadk_event_back) {}
+      return;
+    }
+    if (selected>=count) selected=count-1;
+    eadk_event_t event;
+    for (;;) {
+      clear();
+      line("Saved Networks",29);
+      for (unsigned i=0;i<count;i++) {
+        char row[38];
+        row[0]=i==selected?'>':' ';
+        row[1]=connected[i]?'*':' ';
+        row[2]=' ';
+        strcpy(row+3,names[i]);
+        line(row,50+18*i);
+      }
+      line("OK Connect   Left Forget   Back",214);
+      event=key(call);
+      if (event==eadk_event_back) return;
+      if (event==eadk_event_up && selected) selected--;
+      if (event==eadk_event_down && selected+1<count) selected++;
+      if (event==eadk_event_ok || event==eadk_event_exe || event==eadk_event_left) break;
+    }
+    if (event==eadk_event_left) {
+      clear();
+      line("Forget saved network?",35);
+      line(names[selected],60);
+      line("OK Forget   Back Cancel",214);
+      do {event=key(call);} while(event!=eadk_event_ok && event!=eadk_event_back);
+      if (event==eadk_event_back) continue;
+      event=eadk_event_left;
+    } else if (connected[selected]) {
+      continue;
+    }
+    bool forget=event==eadk_event_left;
+    clear();
+    line(forget?"Forgetting network...":"Connecting to saved network...",35);
+    unsigned reply_length=saved_request(call,forget?WifiForget:WifiSavedConnect,names[selected])
+        ?wait_reply(call,forget?10:24):0;
+    bool success=reply_length==1 && call(PicoWifiRead,0)==1;
+    call(PicoWifiReset,0);
+    line(success?(forget?"Network forgotten":"Wi-Fi connected"):
+         (forget?"Could not forget network":"Could not connect"),64);
+    line("Press a key to return",214);
+    key(call);
+  }
+}
+
+static void offer_save_network(Link call, const char *name) {
+  line("Save this network on the Pico?",94);
+  line(name,116);
+  line("OK Save   Back Skip",214);
+  for (;;) {
+    eadk_event_t event=key(call);
+    if (event==eadk_event_back) return;
+    if (event==eadk_event_ok || event==eadk_event_exe) break;
+  }
+  clear();
+  line(wifi_control(call,WifiSave)==1?"Network saved":"Could not save network",65);
+  line("Press a key to return",214);
+  key(call);
+}
+#endif
 
 enum { WifiChecking=253, StatusIntervalMs=5000, StatusTimeoutMs=4500 };
 
@@ -167,7 +290,11 @@ static void draw_wifi_home(unsigned status, const WifiDetailsView *details) {
     line("EXE  Ping 1.1.1.1",138);
     line("Left  Disconnect Wi-Fi",161);
   }
+#ifdef PICO_LINK_UNIFIED
+  line("VAR  Saved Networks   Back  Exit",214);
+#else
   line("Back  Exit",214);
+#endif
 }
 
 static eadk_event_t wifi_home_key(Link call, unsigned *status, bool shared_status) {
@@ -210,11 +337,15 @@ static eadk_event_t wifi_home_key(Link call, unsigned *status, bool shared_statu
       draw_wifi_home(*status,&details);
     }
     call(PicoLinkPoll,0);
+    update_shared_header(call);
     eadk_keyboard_state_t keys=sample_actions(eadk_keyboard_scan());
     eadk_keyboard_state_t pressed=(keys & ACTION_MASK) | (keys & ~previous);
     previous=keys;
     eadk_event_t event=4*54;
     if(eadk_keyboard_key_down(pressed,eadk_key_back)) event=eadk_event_back;
+#ifdef PICO_LINK_UNIFIED
+    else if(eadk_keyboard_key_down(pressed,eadk_key_var)) event=eadk_event_var;
+#endif
     else if(eadk_keyboard_key_down(pressed,eadk_key_right)) event=eadk_event_right;
     else if(eadk_keyboard_key_down(pressed,eadk_key_left)) event=eadk_event_left;
     else if(eadk_keyboard_key_down(pressed,eadk_key_ok)) event=eadk_event_ok;
@@ -224,7 +355,7 @@ static eadk_event_t wifi_home_key(Link call, unsigned *status, bool shared_statu
       if(pending) call(PicoWifiReset,0);
       pending=false;
       next_check=0;
-    } else if(event==eadk_event_back || (*status!=1 && event==eadk_event_ok) ||
+    } else if(event==eadk_event_back || event==eadk_event_var || (*status!=1 && event==eadk_event_ok) ||
         (*status==1 && (event==eadk_event_left || event==eadk_event_exe))) {
       if(pending) call(PicoWifiReset,0);
       return event;
@@ -247,6 +378,11 @@ int main(void) {
   if(!call(PicoLinkOpen,0)) return 0;
   bool shared_status=call(PicoLinkSharedHeader,0)==PICO_LINK_MAGIC &&
       call(PicoLinkReadWifiIndicator,0)>0xff;
+#ifdef PICO_LINK_UNIFIED
+  use_shared_header=shared_status;
+#endif
+  next_header=0;
+  update_shared_header(call);
   char names[12][33];
   char password[65];
   for(;;) {
@@ -254,6 +390,9 @@ int main(void) {
     eadk_event_t k=wifi_home_key(call,&status,shared_status);
     bool connected=status==1;
     if(k==eadk_event_back) break;
+#ifdef PICO_LINK_UNIFIED
+    if(k==eadk_event_var) {saved_networks(call);continue;}
+#endif
     if(connected && k==eadk_event_left) {
       clear(); line("Disconnecting Pico...",40);
       unsigned response=wifi_control(call,WifiDisconnect);
@@ -390,8 +529,14 @@ int main(void) {
       call(PicoWifiSubmit,2);
       for(unsigned i=0;i<sizeof(password);i++) ((volatile char*)password)[i]=0;
       length=wait_reply(call,30);
-      line(length&&call(PicoWifiRead,0)==1?"Pico connected":"Connection failed or timed out",68);
+      bool joined=length && call(PicoWifiRead,0)==1;
+      line(joined?"Pico connected":"Connection failed or timed out",68);
+#ifdef PICO_LINK_UNIFIED
+      if (joined) offer_save_network(call,names[selected]);
+      else key(call);
+#else
       key(call);
+#endif
     }
     for(unsigned i=0;i<sizeof(password);i++) ((volatile char*)password)[i]=0;
     call(PicoWifiReset,0);

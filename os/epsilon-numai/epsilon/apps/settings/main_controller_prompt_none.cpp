@@ -19,13 +19,14 @@ constexpr MessageTree s_modelMenu[] = {
     MessageTree(I18n::Message::ExamMode),
     MessageTree(I18n::Message::PressToTest),
     MessageTree(I18n::Message::TestMode, s_modelTestModeMenu),
+    MessageTree(I18n::Message::ShowWifiStatus),
     MessageTree(I18n::Message::About, s_modelAboutChildren),
     MessageTree(I18n::Message::ResetCalculator)};
 
 constexpr MessageTree s_model =
     MessageTree(I18n::Message::SettingsApp, s_modelMenu);
 
-constexpr int s_aboutIndex = 14;
+constexpr int s_aboutIndex = 15;
 static_assert(s_modelMenu[s_aboutIndex].label() == I18n::Message::About);
 
 }  // namespace Settings

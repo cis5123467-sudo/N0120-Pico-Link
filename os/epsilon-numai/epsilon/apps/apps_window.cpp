@@ -39,6 +39,10 @@ void AppsWindow::refreshPreferences() { m_titleBarView.refreshPreferences(); }
 
 void AppsWindow::reloadTitleBarView() { m_titleBarView.reload(); }
 
+void AppsWindow::redrawTitleBarView() {
+  redrawRegion(KDRect(0, 0, bounds().width(), Metric::TitleBarHeight));
+}
+
 bool AppsWindow::updateAlphaLock() {
   return m_titleBarView.setShiftAlphaLockStatus(
       Ion::Events::shiftAlphaStatus());

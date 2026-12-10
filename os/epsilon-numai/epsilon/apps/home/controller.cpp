@@ -260,6 +260,12 @@ void Controller::switchToSelectedApp() {
     m_view.reload();
     Ion::ExternalApps::App a = container->externalAppAtIndex(
         appIdx - container->numberOfBuiltinApps());
+#if PLATFORM_DEVICE
+    if (const char* name = a.name(); name && strcmp(name, "Pico Link") == 0) {
+      container->openPicoLauncher(a);
+      return;
+    }
+#endif
     container->switchToExternalApp(a);
   }
 }

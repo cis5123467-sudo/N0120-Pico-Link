@@ -1,6 +1,7 @@
 #include <eadk.h>
 #include <stdio.h>
 #include "pico_link.h"
+#include "pico_header.h"
 #include "action_keys.h"
 
 typedef uint32_t (*LinkCall)(uint32_t operation, uint32_t nonce);
@@ -8,8 +9,10 @@ typedef uint32_t (*LinkCall)(uint32_t operation, uint32_t nonce);
 #ifdef PICO_LINK_HOST_TEST
 extern LinkCall link_call(void);
 #else
+#ifndef PICO_LINK_UNIFIED
 const char eadk_app_name[] __attribute__((section(".rodata.eadk_app_name"))) = "Pico Link";
 const uint32_t eadk_api_level __attribute__((section(".rodata.eadk_api_level"))) = 2;
+#endif
 extern const uint32_t _userland_trampoline_address[];
 
 static LinkCall link_call(void) {
@@ -78,7 +81,7 @@ static void draw_log(LinkCall call, unsigned offset) {
     text("Up/Down Scroll    Back Close",10,216,false,eadk_color_black,eadk_color_white);
 }
 
-int main(void) {
+static int run_diagnostics(bool start_log) {
     init_action_keys();
     LinkCall call = link_call();
     uint32_t state = call ? call(PicoLinkOpen, 0) : PicoLinkClosed;
@@ -86,23 +89,21 @@ int main(void) {
     uint32_t nonce = 0;
     bool shared_header = owns_link && call(PicoLinkSharedHeader, 0) == PICO_LINK_MAGIC;
     bool log_available=owns_link && (call(PicoLinkLogCount,0)&0x80000000u);
-    bool log_open=false;
+    bool log_open=log_available && start_log;
     unsigned log_offset=0;
     uint32_t last_revision=0;
     eadk_keyboard_state_t previous=0;
-    uint64_t last_header = 0;
-    draw(state, nonce, shared_header, log_available);
+    uint64_t next_header = 0;
+    if (log_open) draw_log(call,0);
+    else draw(state, nonce, shared_header, log_available);
     while (true) {
-        uint64_t now = eadk_timing_millis();
-        if (shared_header && (last_header == 0 || now - last_header >= 500)) {
-            call(PicoLinkDrawHeader, 0);
-            last_header = now;
-        }
+        if (shared_header) refresh_pico_header(call,&next_header);
         eadk_keyboard_state_t keys = sample_actions(eadk_keyboard_scan());
         eadk_keyboard_state_t edges=keys & ~previous;
         previous=keys;
         if(log_available && (eadk_keyboard_key_down(edges,eadk_key_var) ||
            (log_open && eadk_keyboard_key_down(keys,eadk_key_back)))) {
+            if (start_log && log_open) break;
             log_open=!log_open;
             log_offset=0;
             if(log_open) draw_log(call,0);
@@ -145,3 +146,13 @@ int main(void) {
     if (owns_link) call(PicoLinkClose, shared_header ? 1 : 0);
     return 0;
 }
+
+int main(void) {
+    return run_diagnostics(false);
+}
+
+#ifdef PICO_LINK_UNIFIED
+int pico_log_main(void) {
+    return run_diagnostics(true);
+}
+#endif

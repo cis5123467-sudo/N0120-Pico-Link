@@ -15,6 +15,7 @@ class AppsWindow : public Escher::Window {
   bool updatePluggedState();
   void refreshPreferences();
   void reloadTitleBarView();
+  void redrawTitleBarView();
   bool updateAlphaLock();
   void hideTitleBarView(bool hide);
   void updateBatteryAnimation();

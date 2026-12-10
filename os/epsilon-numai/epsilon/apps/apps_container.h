@@ -46,6 +46,9 @@ class AppsContainer : public Escher::Container, Ion::Storage::StorageDelegate {
   bool dispatchEvent(Ion::Events::Event event) override;
   void switchToBuiltinApp(Escher::App::Snapshot* snapshot) override;
   void switchToExternalApp(Ion::ExternalApps::App app);
+#if PLATFORM_DEVICE
+  void openPicoLauncher(Ion::ExternalApps::App app);
+#endif
   void run() override;
   bool updateBatteryState();
   void refreshPreferences();
@@ -82,7 +85,7 @@ class AppsContainer : public Escher::Container, Ion::Storage::StorageDelegate {
   void listenToExternalEvents() override;
   bool processEvent(Ion::Events::Event event);
   // Salty-OS keybinds, see shortcuts.h
-  void handleShortcuts();
+  bool handleShortcuts();
   void applyPendingThemeArea();
   bool changeTheme(int offset);
   void toggleExternalApps();
@@ -99,6 +102,29 @@ class AppsContainer : public Escher::Container, Ion::Storage::StorageDelegate {
   bool m_firstUSBEnumeration;
   bool m_dfuBetweenEvents;
 #if PLATFORM_DEVICE
+  class PicoLauncher : public Escher::ViewController {
+   public:
+    PicoLauncher() : Escher::ViewController(nullptr) {}
+    Escher::View* view() override { return &m_view; }
+    bool handleEvent(Ion::Events::Event event) override;
+    void open(Ion::ExternalApps::App app);
+
+   private:
+    void present();
+    class Content : public Escher::View {
+     public:
+      void drawRect(KDContext* ctx, KDRect rect) const override;
+      KDSize minimalSizeForOptimalDisplay() const override {
+        return KDSize(304, 188);
+      }
+      void refresh() { markWholeFrameAsDirty(); }
+      int selection = 0;
+      bool needsCable = false;
+    };
+    Content m_view;
+    Ion::ExternalApps::App m_app;
+  };
+  PicoLauncher m_picoLauncher;
   I18n::Message m_picoHeaderTitle = I18n::Message::PicoLinkUpper;
   uint64_t m_picoProbeDeadline = 0;
   unsigned m_picoIndicator = 0;

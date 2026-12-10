@@ -196,7 +196,9 @@ void TitleBarView::layoutSubviews(bool force) {
     setChildFrame(&m_examModeIconView, KDRectZero, force);
     m_examModeTextView.setMessage(I18n::Message::Default);
   }
-  const bool showWifi = !ExamModeManager::ExamMode().isActive();
+  const bool showWifi = !ExamModeManager::ExamMode().isActive() &&
+                        (m_wifiIconView.usbUnplugged() ||
+                         GlobalPreferences::SharedGlobalPreferences()->showWifiStatus());
   const KDCoordinate wifiMargin = showWifi ? WifiIconView::Width + 4 : 0;
   setChildFrame(&m_wifiIconView,
                 showWifi ? KDRect(bounds().width() - batterySize.width() -

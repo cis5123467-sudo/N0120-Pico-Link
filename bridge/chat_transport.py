@@ -148,36 +148,58 @@ def exchange(serial, payload):
     method, path, body = decode(payload)
     now = datetime.now(timezone.utc)
     rtc = (now.year, now.month, now.day, now.weekday(), now.hour, now.minute, now.second, 0)
-    source = "from machine import RTC\n" + f"RTC().datetime({rtc!r})\n" + PICO_SOURCE.read_text() + (
-        "\nimport binascii,network\n"
+    # Keep the stateless HTTP helper in the Pico's REPL globals. A Pico reset
+    # clears the helper and makes the next request install it again.
+    call = (
+        "import binascii,network,json\n"
         "if not network.WLAN(network.STA_IF).isconnected():\n"
         " print(binascii.b2a_base64(b'[503,{\"error\":\"Pico Wi-Fi disconnected\"}]').decode().strip())\n"
+        "elif globals().get('_calcgpt_http_version') != 2:\n"
+        " print('CALCGPT_HTTP_UNLOADED')\n"
         "else:\n"
         f" s,r=request({host!r},{int(os.environ.get('CALCGPT_PORT', '8443'))},"
         f"{Path(certificate).read_bytes()!r},{token!r},{method!r},{path!r},{body!r})\n"
         " print(binascii.b2a_base64(json.dumps([s,r]).encode()).decode().strip())\n"
     )
-    status, result = json.loads(base64.b64decode(execute(serial, source, 38).strip(), validate=True))
+    clock = "from machine import RTC\n" + f"RTC().datetime({rtc!r})\n"
+    result = execute(serial, call, 38).strip()
+    if result == "CALCGPT_HTTP_UNLOADED":
+        install = PICO_SOURCE.read_text() + "\n_calcgpt_http_version=2\n"
+        result = execute(serial, clock + install + call, 38).strip()
+    status, result = json.loads(base64.b64decode(result.rpartition('\n')[2], validate=True))
     return encode(payload[:1], status, result)
 
 
 def decode(payload):
     command, *fields = payload.decode("utf-8").split("\n", 3)
+    if command == "B" and not fields:
+        return "GET", "/bootstrap", None
     if command == "G" and not fields:
         return "GET", "/health", None
     if command == "L" and len(fields) == 1 and fields[0].isdigit():
         return "GET", "/chats?offset=" + fields[0], None
     if command == "N" and len(fields) == 1 and re.fullmatch(r"[0-9a-f]{16}", fields[0]):
         return "POST", "/chats", {"request": fields[0]}
+    if fields and re.fullmatch(r"[0-9a-f]{16}", fields[0]):
+        if command == "X" and len(fields) == 1:
+            return "POST", "/temporary/close", {"session": fields[0]}
+        if command in ("T0", "T1", "T2") and len(fields) == 3:
+            return "POST", "/temporary/send", {
+                "session": fields[0], "request": fields[1], "text": fields[2],
+                "answer_length": ("short", "worked_steps", "full")[int(command[1])],
+            }
     if not fields or not re.fullmatch(r"[0-9a-f]{32}", fields[0]):
         raise ValueError("Invalid chat ID")
     chat = fields[0]
-    if command == "A" and len(fields) == 1:
-        return "POST", "/active", {"chat": chat}
+    if command in ("A", "O") and len(fields) == 1:
+        return "POST", "/open" if command == "O" else "/active", {"chat": chat}
     if command == "H" and len(fields) == 2 and fields[1].isdigit():
         return "GET", "/messages/" + chat + ("?before=" + fields[1] if fields[1] != "0" else ""), None
-    if command == "S" and len(fields) == 3:
-        return "POST", "/send", {"chat": chat, "request": fields[1], "text": fields[2]}
+    if command in ("S", "S0", "S1", "S2") and len(fields) == 3:
+        body = {"chat": chat, "request": fields[1], "text": fields[2]}
+        if command != "S":
+            body["answer_length"] = ("short", "worked_steps", "full")[int(command[1])]
+        return "POST", "/send", body
     raise ValueError("Invalid chat request")
 
 
@@ -195,13 +217,18 @@ def encode(command, status, result):
         rows.extend(c["id"] + " " + display(c["title"]).replace("\n", " ")[:40]
                     for c in result["chats"])
         text = "\n".join(rows)
-    elif command == b"H":
+    elif command in (b"H", b"B", b"O"):
         messages = result["messages"]
         text = str(messages[0]["id"] if messages else 0) + "\n"
         text += "\n\n".join(("You" if m["role"] == "user" else "Assistant") + "\n" +
                              clip_bytes(display_math(m["text"], mark=True) if m["role"] == "assistant" else display(m["text"]), 900) for m in messages)
-    elif command == b"S":
+        if command != b"H":
+            model = display(result.get("model", "")).replace("\n", " ")[:42]
+            text = f"{model}\n{result['id'] or '-'}\n{text}"
+    elif command in (b"S", b"T"):
         text = clip_bytes(display_math(result["reply"], mark=True), 3400)
+    elif command == b"X":
+        text = "Closed" if result.get("closed") else "Unknown close status"
     else:
         text = result["id"]
     return ("+" + text).encode()

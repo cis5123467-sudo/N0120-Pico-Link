@@ -67,6 +67,7 @@ class MainController : public Escher::SelectableListViewController<
   constexpr static int k_brightnessCellType = 1;
   constexpr static int k_popUpCellType = 2;
   constexpr static int k_resetCellType = 3;
+  constexpr static int k_wifiStatusCellType = 4;
   // Model index
   constexpr static int k_indexOfExamModeCell = 11;
   // Max number of visible cells
@@ -84,7 +85,7 @@ class MainController : public Escher::SelectableListViewController<
       m_brightnessCell;
   Escher::MenuCell<Escher::MessageTextView, Escher::EmptyCellWidget,
                    Escher::SwitchView>
-      m_popUpCell;
+      m_popUpCell, m_wifiStatusCell;
   Escher::ButtonCell m_resetButton;
   PreferencesController m_preferencesController;
   DisplayModeController m_displayModeController;

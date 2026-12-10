@@ -236,9 +236,11 @@ constexpr unsigned kLogCapacity = 24;
 static uint32_t s_log[kLogCapacity];
 static unsigned s_logNext, s_logCount, s_logRevision;
 static bool s_recovering;
+static uint64_t s_reconnectDeadline;
 static char s_clipboard[183];
 static unsigned s_clipboardLength;
 static bool s_clipboardReady;
+static unsigned s_selectedTool;
 
 void record(PicoLogEvent event) {
   s_log[s_logNext] = (uint32_t(Ion::Timing::millis() / 1000) << 3) | event;
@@ -259,6 +261,7 @@ void close(bool reenable = true) {
   s_usbActive = false;
   s_recovering = false;
   s_background = false;
+  s_reconnectDeadline = 0;
   if (reenable && Ion::USB::isPlugged()) {
     Ion::Timing::msleep(25);
     Ion::USB::enable();
@@ -323,6 +326,37 @@ void picoLinkCloseForeground() {
 
 extern "C" uint32_t picoLinkCall(uint32_t operation, uint32_t nonce) {
   using namespace Ion::Device::USB;
+  if (operation == PicoLinkSelectTool || operation == PicoLinkTakeTool) {
+    if (Ion::ExamMode::get().isActive()) return 0;
+    if (operation == PicoLinkSelectTool) {
+      s_selectedTool = nonce <= 3 ? nonce : 0;
+      return 1;
+    }
+    unsigned selected = s_selectedTool;
+    s_selectedTool = 0;
+    return selected ? 0x100u + selected : 0;
+  }
+  if (operation == PicoLinkReconnectStart || operation == PicoLinkReconnectPoll) {
+    if (!Ion::USB::isPlugged() || Ion::ExamMode::get().isActive()) {
+      s_reconnectDeadline = 0;
+      return PicoReconnectUnavailable;
+    }
+    if (operation == PicoLinkReconnectStart) {
+      if (!s_device && !picoLinkStartBackground())
+        return PicoReconnectUnavailable;
+      record(PicoLogRecovery);
+      s_device->receivedStatus = false;
+      Ion::USB::disable();
+      s_usbActive = false;
+      s_recovering = true;
+      s_reconnectDeadline = Ion::Timing::millis() + 10000;
+    }
+    if (!s_reconnectDeadline || !s_device) return PicoReconnectUnavailable;
+    picoLinkCall(PicoLinkPoll, 0);
+    if (s_device && s_device->receivedStatus) return PicoReconnectDone;
+    return Ion::Timing::millis() < s_reconnectDeadline
+               ? PicoReconnectPending : PicoReconnectTimedOut;
+  }
   if (operation == PicoLinkClose && s_device && s_usbActive &&
       Ion::USB::isPlugged() && !Ion::ExamMode::get().isActive() && nonce == 1) {
     s_device->clearWifi();

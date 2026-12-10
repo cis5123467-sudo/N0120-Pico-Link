@@ -23,6 +23,7 @@ class WifiIconView : public Escher::View {
  public:
   void drawRect(KDContext* ctx, KDRect rect) const override;
   void setStatus(unsigned status);
+  bool usbUnplugged() const { return m_status == UsbUnplugged; }
   constexpr static unsigned UsbUnplugged = 3;
   constexpr static KDCoordinate Width = 14;
   constexpr static KDCoordinate Height = 10;
@@ -38,7 +39,12 @@ class TitleBarView : public Escher::View {
   void drawRect(KDContext* ctx, KDRect rect) const override;
 
   void setTitle(I18n::Message title);
-  void setWifiStatus(unsigned status) { m_wifiIconView.setStatus(status); }
+  void setWifiStatus(unsigned status) {
+    bool plugStatusChanged =
+        m_wifiIconView.usbUnplugged() != (status == WifiIconView::UsbUnplugged);
+    m_wifiIconView.setStatus(status);
+    if (plugStatusChanged) reload();
+  }
   bool setChargeState(Ion::Battery::Charge chargeState);
   void updateBatteryAnimation();
   bool setIsCharging(bool isCharging);

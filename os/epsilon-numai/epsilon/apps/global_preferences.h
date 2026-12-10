@@ -139,6 +139,15 @@ class GlobalPreferences : public Escher::LayoutPreferences::Interface,
     s_data->m_combinedPreferences.showPopUp = showPopUp;
   }
 
+  // Store the inverse flag in a reserved bit so existing preferences show Wi-Fi.
+  bool showWifiStatus() const {
+    return !(s_data->m_combinedPreferences.padding & 1);
+  }
+  void setShowWifiStatus(bool show) {
+    auto& preferences = s_data->m_combinedPreferences;
+    preferences.padding = (preferences.padding & ~1u) | !show;
+  }
+
   constexpr static int NumberOfBrightnessStates = 12;
   int brightnessLevel() const { return s_data->m_brightnessLevel; }
   void setBrightnessLevel(int brightnessLevel);

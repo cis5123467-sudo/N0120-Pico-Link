@@ -14,6 +14,11 @@ void Window::redraw(bool force) {
   View::redraw(bounds());
 }
 
+void Window::redrawRegion(KDRect region) {
+  region = region.intersectedWith(bounds());
+  View::redraw(region, region);
+}
+
 void Window::setContentView(View* contentView) {
   m_contentView = contentView;
   markWholeFrameAsDirty();

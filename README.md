@@ -24,7 +24,7 @@ Both devices connect to the Mac over USB. The Pico makes HTTPS requests over its
 | Manage Wi-Fi | Scan, join and disconnect networks. Shows SSID, IPv4 address and observed connection duration. EXE pings 1.1.1.1 when connected. |
 | CalcGPT | Compose prompts, select saved chats using VAR and send with EXE. Uses the gateway's selected model, keeps conversation context and renders common maths notation. |
 
-CalcGPT supports native Shift and Alpha input, a Toolbox keyboard and numbered maths prompt menus on Shift+1–6. Left/Right moves the draft cursor. Up loads older messages when you reach the top of the transcript. The apps use the shared Epsilon status where available. CalcGPT is disabled in exam mode.
+CalcGPT supports native Shift and Alpha input, a Toolbox keyboard and numbered maths prompt menus on Shift+1–8 and answer length on Shift+9. Left/Right moves the draft cursor. Up loads older messages when you reach the top of the transcript. The apps use the shared Epsilon status where available. CalcGPT is disabled in exam mode.
 
 ## Install and run
 
@@ -62,3 +62,15 @@ In Pico Link, press **VAR** to open the connection log, **Up/Down** to scroll
 and **Back** to close. It shows the last 24 USB events, newest first, with
 elapsed time since boot. The log resets on reboot and holds only timestamps
 and event types.
+
+### Unified Pico Link app
+
+Run `sh build-unified.sh` to build `artifacts/n0120-pico-link-unified.nwa`.
+The **Pico Link** tile opens a launcher for CalcGPT, Manage Wi-Fi and Pico Link
+diagnostics. Back from a tool returns to the launcher. It uses the N0120 Pico
+Link Slot B firmware and Mac relay.
+
+The launcher draws on the dark menu and gold selection highlight in the
+original [N0120-Claude project](https://github.com/elaralia/N0120-Claude).
+
+The [v0.1.8 build notes](docs/RELEASE-v0.1.8.md) cover Diagnostics, saved Wi-Fi profiles, the shared header preference, and the NumAI × CalcGPT handoff.

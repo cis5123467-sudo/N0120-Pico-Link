@@ -146,6 +146,11 @@ bool MainController::handleEvent(Ion::Events::Event event) {
     GlobalPreferences::SharedGlobalPreferences()->setShowPopUp(
         !SharedGlobalPrefs().showPopUp());
     m_selectableListView.reloadSelectedCell();
+  } else if (type == k_wifiStatusCellType) {
+    GlobalPreferences::SharedGlobalPreferences()->setShowWifiStatus(
+        !SharedGlobalPrefs().showWifiStatus());
+    AppsContainer::sharedAppsContainer()->reloadTitleBarView();
+    m_selectableListView.reloadSelectedCell();
   } else if (type == k_brightnessCellType) {
     int delta = Ion::Backlight::MaxBrightness /
                 GlobalPreferences::NumberOfBrightnessStates;
@@ -196,6 +201,8 @@ KDCoordinate MainController::nonMemoizedRowHeight(int row) {
       return protectedNonMemoizedRowHeight(&m_brightnessCell, row);
     case k_popUpCellType:
       return protectedNonMemoizedRowHeight(&m_popUpCell, row);
+    case k_wifiStatusCellType:
+      return protectedNonMemoizedRowHeight(&m_wifiStatusCell, row);
     case k_resetCellType:
       return protectedNonMemoizedRowHeight(&m_resetButton, row);
     default:
@@ -214,6 +221,7 @@ HighlightCell* MainController::reusableCell(int index, int type) {
   if (type == k_popUpCellType) {
     return &m_popUpCell;
   }
+  if (type == k_wifiStatusCellType) return &m_wifiStatusCell;
   if (type == k_resetCellType) {
     return &m_resetButton;
   }
@@ -232,6 +240,8 @@ int MainController::typeAtRow(int row) const {
   switch (messageAtModelIndex(getModelIndex(row))) {
     case I18n::Message::Brightness:
       return k_brightnessCellType;
+    case I18n::Message::ShowWifiStatus:
+      return k_wifiStatusCellType;
     case I18n::Message::UpdatePopUp:
     case I18n::Message::BetaPopUp:
       return k_popUpCellType;
@@ -268,6 +278,10 @@ void MainController::fillCellForRow(HighlightCell* cell, int row) {
   if (type == k_popUpCellType) {
     assert(cell == &m_popUpCell);
     m_popUpCell.accessory()->setState(SharedGlobalPrefs().showPopUp());
+    return;
+  }
+  if (type == k_wifiStatusCellType) {
+    m_wifiStatusCell.accessory()->setState(SharedGlobalPrefs().showWifiStatus());
     return;
   }
   assert(type == k_defaultCellType);

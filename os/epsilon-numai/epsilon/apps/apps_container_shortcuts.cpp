@@ -3,17 +3,45 @@
 #include "shortcuts.h"
 #include "theme_manager.h"
 
-#if !PLATFORM_DEVICE
 #include <ion/timing.h>
+#if PLATFORM_DEVICE
+#include <ion/src/device/shared/usb/pico_link.h>
+#else
 #include "../../shared/ion/src/simulator/shared/theme_area.h"
 #endif
 
 /* Salty-OS keybinds handling. The keys themselves are assigned in
  * shortcuts.h: this file only knows about Shortcuts::Action values. */
 
-void AppsContainer::handleShortcuts() {
+bool AppsContainer::handleShortcuts() {
   const Shortcuts::ActiveSet active(Ion::Keyboard::scan());
 
+#if PLATFORM_DEVICE
+  if (active.isActive(Shortcuts::Action::ReconnectBridge) && activeApp()) {
+    const bool newPress = active.isNewlyActive(Shortcuts::Action::ReconnectBridge,
+                                               m_activeShortcuts);
+    m_activeShortcuts = active;
+    if (newPress) {
+      activeApp()->displayWarning(I18n::Message::PicoReconnecting, true);
+      window()->redraw();
+      unsigned result = picoLinkCall(PicoLinkReconnectStart, 0);
+      while (result == PicoReconnectPending) {
+        Ion::Timing::msleep(10);
+        result = picoLinkCall(PicoLinkReconnectPoll, 0);
+      }
+      if (result == PicoReconnectTimedOut && picoLinkBackgroundActive()) {
+        picoLinkCall(PicoLinkClose, 0);
+      }
+      m_picoProbeDeadline = Ion::Timing::millis() + 6000;
+      auto message = result == PicoReconnectDone ? I18n::Message::PicoReconnected
+                   : result == PicoReconnectTimedOut ? I18n::Message::PicoRelayTimeout
+                   : I18n::Message::PicoConnectUsb;
+      activeApp()->displayWarning(message, true);
+      window()->redraw();
+    }
+    return true;
+  }
+#endif
   if (active.isNewlyActive(Shortcuts::Action::ToggleExternalApps,
                            m_activeShortcuts)) {
     toggleExternalApps();
@@ -53,6 +81,7 @@ void AppsContainer::handleShortcuts() {
   }
 
   m_activeShortcuts = active;
+  return false;
 }
 
 bool AppsContainer::changeTheme(int offset) {

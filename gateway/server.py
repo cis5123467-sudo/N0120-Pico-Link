@@ -1,6 +1,7 @@
 """Private CalcGPT gateway. Start in mock mode before configuring a provider."""
 
 import argparse
+from dataclasses import dataclass, field
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -8,6 +9,8 @@ import os
 from pathlib import Path
 import sqlite3
 import ssl
+from threading import Lock
+from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
@@ -33,12 +36,39 @@ CREATE TABLE IF NOT EXISTS settings (
 """
 
 
+ANSWER_LENGTHS = {
+    "short": "Give a short answer with only essential details.",
+    "worked_steps": "Show the steps needed to reach the answer.",
+    "full": "Give a full explanation, including why each key step works.",
+}
+
+
+def message_error(request, prompt, answer_length):
+    if answer_length is not None and (
+            not isinstance(answer_length, str) or answer_length not in ANSWER_LENGTHS):
+        return "Invalid answer length"
+    if (not isinstance(request, str) or not 1 <= len(request) <= 64
+            or not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 1500):
+        return "Invalid message"
+    return None
+
+
+@dataclass
+class TemporaryChat:
+    touched: float
+    history: list = field(default_factory=list)
+    requests: dict = field(default_factory=dict)
+    pending: bool = False
+
+
 class Gateway:
     def __init__(self, database, token, generate, model="mock"):
         self.database = database
         self.token = token
         self.generate = generate
         self.model = model
+        self.temporary_chats = {}
+        self.temporary_lock = Lock()
         with self.connect() as db:
             db.executescript(SCHEMA)
 
@@ -48,10 +78,25 @@ class Gateway:
         db.execute("PRAGMA foreign_keys = ON")
         return db
 
+    @staticmethod
+    def messages(db, chat, before=9223372036854775807, limit=4):
+        rows = db.execute(
+            "SELECT id,role,text FROM messages WHERE chat=? AND id<? ORDER BY id DESC LIMIT ?",
+            (chat, before, limit),
+        )
+        return [dict(row) for row in reversed(list(rows))]
+
     def get(self, path, query):
         if path == "/health":
             return 200, {"ok": True, "model": self.model}
         with self.connect() as db:
+            if path == "/bootstrap":
+                row = db.execute(
+                    "SELECT value FROM settings JOIN chats ON chats.id=settings.value WHERE key='active'"
+                ).fetchone()
+                chat = row[0] if row else None
+                return 200, {"id": chat, "model": self.model,
+                             "messages": self.messages(db, chat, limit=2) if chat else []}
             if path == "/chats":
                 rows = db.execute(
                     "SELECT id,title FROM chats ORDER BY updated DESC,rowid DESC LIMIT 12 OFFSET ?",
@@ -64,14 +109,21 @@ class Gateway:
                 if not db.execute("SELECT 1 FROM chats WHERE id=?", (chat,)).fetchone():
                     return 404, {"error": "Chat not found"}
                 before = int(query.get("before", ["9223372036854775807"])[0])
-                rows = db.execute(
-                    "SELECT id,role,text FROM messages WHERE chat=? AND id<? ORDER BY id DESC LIMIT 4",
-                    (chat, before),
-                )
-                return 200, {"messages": [dict(r) for r in reversed(list(rows))]}
+                return 200, {"messages": self.messages(db, chat, before)}
         return 404, {"error": "Unknown route"}
 
     def post(self, path, payload):
+        if path in ("/temporary/send", "/temporary/close"):
+            session = payload.get("session")
+            if (not isinstance(session, str) or len(session) != 16
+                    or any(char not in "0123456789abcdef" for char in session)):
+                return 400, {"error": "Invalid temporary session ID"}
+            if path == "/temporary/close":
+                with self.temporary_lock:
+                    self.temporary_chats.pop(session, None)
+                return 200, {"closed": True}
+            return self.send_temporary(session, payload.get("request"), payload.get("text"),
+                                       payload.get("answer_length"))
         if path == "/chats":
             request = payload.get("request")
             if request is not None and (not isinstance(request, str) or not 1 <= len(request) <= 64):
@@ -84,14 +136,18 @@ class Gateway:
         chat = payload.get("chat")
         if not isinstance(chat, str):
             return 400, {"error": "Chat required"}
-        if path == "/active":
+        if path in ("/active", "/open"):
             with self.connect() as db:
                 if not db.execute("SELECT 1 FROM chats WHERE id=?", (chat,)).fetchone():
                     return 404, {"error": "Chat not found"}
                 self.activate(db, chat)
+                if path == "/open":
+                    return 200, {"id": chat, "model": self.model,
+                                 "messages": self.messages(db, chat, limit=2)}
             return 200, {"id": chat}
         if path == "/send":
-            return self.send(chat, payload.get("request"), payload.get("text"))
+            return self.send(chat, payload.get("request"), payload.get("text"),
+                             payload.get("answer_length"))
         return 404, {"error": "Unknown route"}
 
     @staticmethod
@@ -99,10 +155,9 @@ class Gateway:
         db.execute("REPLACE INTO settings VALUES('active',?)", (chat,))
         db.execute("UPDATE chats SET updated=unixepoch() WHERE id=?", (chat,))
 
-    def send(self, chat, request, prompt):
-        if (not isinstance(request, str) or not 1 <= len(request) <= 64
-                or not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 1500):
-            return 400, {"error": "Invalid message"}
+    def send(self, chat, request, prompt, answer_length=None):
+        if error := message_error(request, prompt, answer_length):
+            return 400, {"error": error}
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             prior = db.execute("SELECT * FROM requests WHERE id=?", (request,)).fetchone()
@@ -123,9 +178,7 @@ class Gateway:
             )]
             db.execute("INSERT INTO requests(id,chat,prompt) VALUES(?,?,?)", (request, chat, prompt))
         try:
-            reply = self.generate(history, prompt)
-            if not isinstance(reply, str) or not reply.strip():
-                raise ValueError("Empty provider response")
+            reply = self.generate_reply(history, prompt, answer_length)
         except Exception:
             with self.connect() as db:
                 db.execute("UPDATE requests SET failed=1 WHERE id=?", (request,))
@@ -141,6 +194,66 @@ class Gateway:
         return 200, {"reply": reply}
 
 
+    def generate_reply(self, history, prompt, answer_length):
+        provider_prompt = prompt
+        if answer_length is not None:
+            provider_prompt = f"{prompt}\n\nReply format: {ANSWER_LENGTHS[answer_length]}"
+        reply = self.generate(history, provider_prompt)
+        if not isinstance(reply, str) or not reply.strip():
+            raise ValueError("Empty provider response")
+        return reply
+
+    def expire_temporary_chats(self):
+        deadline = monotonic() - 600
+        with self.temporary_lock:
+            expired = [key for key, chat in self.temporary_chats.items()
+                       if chat.touched < deadline]
+            for key in expired:
+                del self.temporary_chats[key]
+
+    def send_temporary(self, session, request, prompt, answer_length):
+        if error := message_error(request, prompt, answer_length):
+            return 400, {"error": error}
+        with self.temporary_lock:
+            chat = self.temporary_chats.get(session)
+            if chat is None:
+                if len(self.temporary_chats) >= 32:
+                    return 503, {"error": "Too many temporary chats. Retry shortly."}
+                chat = self.temporary_chats[session] = TemporaryChat(monotonic())
+            chat.touched = monotonic()
+            previous = chat.requests.get(request)
+            if previous:
+                old_prompt, old_length, response = previous
+                if (old_prompt, old_length) != (prompt, answer_length):
+                    return 409, {"error": "Request ID already in use"}
+                return response
+            if chat.pending:
+                return 409, {"error": "A reply is already pending"}
+            chat.pending = True
+            chat.requests[request] = (prompt, answer_length, (202, {"pending": True}))
+            history = list(chat.history)
+
+        try:
+            reply = self.generate_reply(history, prompt, answer_length)
+            response = (200, {"reply": reply})
+        except Exception:
+            response = (502, {"error": "Reply could not be completed"})
+
+        with self.temporary_lock:
+            if self.temporary_chats.get(session) is not chat:
+                return 410, {"error": "Temporary chat closed"}
+            chat.pending = False
+            chat.touched = monotonic()
+            chat.requests[request] = (prompt, answer_length, response)
+            if len(chat.requests) > 24:
+                del chat.requests[next(iter(chat.requests))]
+            if response[0] == 200:
+                chat.history.extend(({"role": "user", "text": prompt},
+                                     {"role": "assistant", "text": reply}))
+                del chat.history[:-24]
+        return response
+
+
 def mock_reply(history, prompt):
     previous = next((entry["text"] for entry in reversed(history) if entry["role"] == "user"), None)
     if previous:
@@ -149,6 +262,8 @@ def mock_reply(history, prompt):
 
 
 class RequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *_args):
         pass
 
@@ -184,10 +299,14 @@ class RequestHandler(BaseHTTPRequestHandler):
 
 
 class GatewayServer(ThreadingHTTPServer):
+    def service_actions(self):
+        super().service_actions()
+        self.gateway.expire_temporary_chats()
+
     def process_request_thread(self, request, client_address):
         # Handshake in the worker so a slow or TCP-only client cannot block accept.
         try:
-            request.settimeout(8)
+            request.settimeout(15)
             with self.tls.wrap_socket(request, server_side=True) as secured:
                 self.finish_request(secured, client_address)
         except (OSError, TimeoutError):

@@ -9,5 +9,5 @@ class Device:
    raise AssertionError("Legacy read must not run before the bounded read")
 calls=[]
 relay.chat_exchange=lambda serial, data: calls.append(data) or b'+OK'
-relay.wifi_operation(Device(),None,{})
+relay.wifi_operation(Device(),object(),{})
 assert calls==[payload], 'No reply: multi-packet send never reached the gateway'

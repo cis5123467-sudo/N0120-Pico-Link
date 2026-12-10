@@ -48,6 +48,7 @@ enum class Action : uint8_t {
   NextTheme,
   ToggleExternalApps,
   OpenSettings,
+  ReconnectBridge,
   NumberOfActions,
 };
 
@@ -67,6 +68,8 @@ constexpr Ion::Keyboard::Key KeyForAction(Action action) {
       return SALTY_SHORTCUT_KEY_NEXT_THEME;
     case Action::ToggleExternalApps:
       return SALTY_SHORTCUT_KEY_TOGGLE_EXTERNAL_APPS;
+    case Action::ReconnectBridge:
+      return Ion::Keyboard::Key::Back;
     default:
       return Ion::Keyboard::Key::None;
   }
@@ -75,7 +78,7 @@ constexpr Ion::Keyboard::Key KeyForAction(Action action) {
 /* An action that fires once per press (and not at every event while the keys
  * are held) must be handled with ActiveSet::isNewlyActive(). */
 constexpr bool FiresOncePerPress(Action action) {
-  return action == Action::ToggleExternalApps;
+  return action == Action::ToggleExternalApps || action == Action::ReconnectBridge;
 }
 
 inline bool IsPrefixHeld(Ion::Keyboard::State keyboardState) {

@@ -1,5 +1,6 @@
 #include "apps_container.h"
 
+
 #if PLATFORM_DEVICE
 #include <ion/src/device/shared/usb/pico_link.h>
 #endif
@@ -180,7 +181,7 @@ void AppsContainer::didSuspend() {
 bool AppsContainer::dispatchEvent(Ion::Events::Event event) {
   bool alphaLockWantsRedraw = updateAlphaLock();
 
-  handleShortcuts();
+  if (handleShortcuts()) return true;
 
   /*------------------------------------------------------------------------*/
 
@@ -311,6 +312,82 @@ void AppsContainer::showTitleBar(I18n::Message title) {
   m_window.hideTitleBarView(false);
 }
 
+#if PLATFORM_DEVICE
+void AppsContainer::openPicoLauncher(Ion::ExternalApps::App app) {
+  m_picoLauncher.open(app);
+}
+
+void AppsContainer::PicoLauncher::open(Ion::ExternalApps::App app) {
+  m_app = app;
+  m_view.selection = 0;
+  m_view.needsCable = false;
+  present();
+}
+
+void AppsContainer::PicoLauncher::present() {
+  App::app()->displayModalViewController(this, KDGlyph::k_alignCenter,
+                                        KDGlyph::k_alignCenter);
+}
+
+void AppsContainer::PicoLauncher::Content::drawRect(KDContext* ctx,
+                                                    KDRect rect) const {
+  constexpr KDColor background = KDColor::RGB24(0x10141b);
+  constexpr KDColor gold = KDColor::RGB24(0xffb734);
+  constexpr KDColor white = KDColor::RGB24(0xffffff);
+  constexpr KDColor muted = KDColor::RGB24(0xb5b8c0);
+  const char* labels[] = {"CalcGPT", "Manage Wi-Fi", "Diagnostics"};
+  const char* details[] = {"Chats and maths tools", "Networks and ping",
+                           "Connection checks and log"};
+  auto text = [&](const char* value, KDPoint point, KDColor ink, KDColor paper) {
+    ctx->drawString(value, point,
+                    {.glyphColor = ink, .backgroundColor = paper,
+                     .font = KDFont::Size::Small});
+  };
+  ctx->fillRect(rect, background);
+  ctx->fillRect(KDRect(0, 0, bounds().width(), 23), gold);
+  text("PICO LINK", KDPoint(12, 4), background, gold);
+  for (int i = 0; i < 3; i++) {
+    const int y = 30 + 42 * i;
+    const bool active = i == selection;
+    auto paper = active ? gold : background;
+    ctx->fillRect(KDRect(7, y, bounds().width() - 14, 38), paper);
+    text(labels[i], KDPoint(16, y + 2), active ? background : white, paper);
+    text(details[i], KDPoint(16, y + 20), active ? background : muted, paper);
+  }
+  text(needsCable ? "Connect the USB cable to the Mac" : "OK / EXE Open   Back Close",
+       KDPoint(12, 164), muted, background);
+}
+
+bool AppsContainer::PicoLauncher::handleEvent(Ion::Events::Event event) {
+  using namespace Ion::Events;
+  if (event == Back) {
+    App::app()->modalViewController()->dismissModal();
+    return true;
+  }
+  if (event == Up || event == Down) {
+    int next = m_view.selection + (event == Up ? -1 : 1);
+    if (next >= 0 && next < 3) m_view.selection = next;
+    m_view.needsCable = false;
+    m_view.refresh();
+    return true;
+  }
+  if (event != OK && event != EXE) return false;
+  if (!Ion::USB::isPlugged()) {
+    m_view.needsCable = true;
+    m_view.refresh();
+    return true;
+  }
+  const unsigned tool = static_cast<unsigned>(m_view.selection) + 1;
+  auto* container = AppsContainer::sharedAppsContainer();
+  App::app()->modalViewController()->dismissModal();
+  picoLinkCall(PicoLinkSelectTool, tool);
+  container->switchToExternalApp(m_app);
+  picoLinkCall(PicoLinkSelectTool, 0);
+  present();
+  return true;
+}
+#endif
+
 typedef void (*ExternalAppMain)();
 
 void AppsContainer::switchToExternalApp(Ion::ExternalApps::App app) {
@@ -327,10 +404,33 @@ void AppsContainer::switchToExternalApp(Ion::ExternalApps::App app) {
   }
   m_picoHeaderTitle = usesPico && strcmp(externalName, "CalcGPT") == 0
       ? I18n::Message::CalcGPTUpper : I18n::Message::PicoLinkUpper;
-  if (!usesPico && picoLinkBackgroundActive()) picoLinkCall(PicoLinkClose, 0);
+  const char* numaiVersion = externalName && strcmp(externalName, "NumAI") == 0
+      ? app.numaiVersion() : nullptr;
+  bool hasCalcGPT = false;
+  if (numaiVersion) {
+    for (const char* part = numaiVersion; *part; part++) {
+      if (strncmp(part, "-calcgpt", 8) == 0) {
+        hasCalcGPT = true;
+        break;
+      }
+    }
+  }
+  if (hasCalcGPT) {
+    // Keep the bridge enumerated for the embedded composer. When the user
+    // sends, CalcGPT takes over the same device as the standalone app does.
+    picoLinkStartBackground();
+  } else if (!usesPico && picoLinkBackgroundActive()) {
+    picoLinkCall(PicoLinkClose, 0);
+  }
 #endif
   // TODO: should we set stricter MPU bounds?
   Container::switchToBuiltinApp(nullptr);
+#if PLATFORM_DEVICE
+  if (usesPico) {
+    // The external tool draws its content. Home's old modal must not redraw over it.
+    m_window.setContentView(nullptr);
+  }
+#endif
   reloadTitleBarView();
   Ion::Events::setSpinner(false);
   Ion::Display::setScreenshotCallback(nullptr);
@@ -350,7 +450,7 @@ void AppsContainer::switchToExternalApp(Ion::ExternalApps::App app) {
   Internal::TreeStack::SharedTreeStack.init();
   Pool::sharedPool.init();
 #if PLATFORM_DEVICE
-  if (usesPico) {
+  if (usesPico || hasCalcGPT) {
     if (const char* expression = picoLinkTakeClipboard())
       Escher::Clipboard::SharedClipboard()->storeText(expression);
     picoLinkCall(PicoLinkClose, 1);
@@ -631,7 +731,7 @@ void AppsContainer::drawPicoLinkHeader() {
                                               : WifiIconView::UsbUnplugged);
   m_window.updateAlphaLock();
   m_window.reloadTitleBarView();
-  m_window.redraw();
+  m_window.redrawTitleBarView();
 }
 
 void picoLinkDrawSharedHeader() {

@@ -14,6 +14,15 @@ enum PicoLinkOperation {
   PicoLinkRecoverUnreadChat,
   PicoLinkLogCount, PicoLinkLogEntry,
   PicoLinkClipboardReset, PicoLinkClipboardAppend, PicoLinkClipboardCommit,
+  PicoLinkReconnectStart, PicoLinkReconnectPoll,
+  PicoLinkSelectTool, PicoLinkTakeTool,
+};
+
+enum PicoReconnectStatus {
+  PicoReconnectUnavailable = 0x100,
+  PicoReconnectPending,
+  PicoReconnectDone,
+  PicoReconnectTimedOut,
 };
 
 enum PicoWifiIndicator {

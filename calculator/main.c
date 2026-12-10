@@ -3,18 +3,27 @@
 #include <stdlib.h>
 #include <string.h>
 #include "pico_link.h"
+#include "pico_header.h"
 #include "action_keys.h"
 #include "prompts.h"
 #include "math_view.h"
+#ifdef PICO_LINK_UNIFIED
+#include "scriptstore.h"
+#endif
 
+#ifndef PICO_LINK_UNIFIED
 const char eadk_app_name[] __attribute__((section(".rodata.eadk_app_name"))) = "CalcGPT";
 const uint32_t eadk_api_level __attribute__((section(".rodata.eadk_api_level"))) = 2;
+#endif
 extern const uint32_t _userland_trampoline_address[];
 
 typedef uint32_t (*Link)(uint32_t, uint32_t);
-static Link link;
+static Link link, bridge;
+static uint64_t next_header;
+static bool embedded_session;
 static char reply[4097], transcript[4097], request[249];
 static char chat[33], draft[183], message_id[17], new_chat_id[17];
+static char temporary_chat[17];
 static unsigned long before;
 static unsigned scroll;
 static char model[43];
@@ -50,7 +59,7 @@ static void refresh_modifiers(void) {
     unsigned status=modifiers();
     if (status != previous) {
         previous = status;
-        link(PicoLinkDrawHeader, 0);
+        next_header=0;
     }
 }
 
@@ -59,6 +68,69 @@ static size_t cursor;
 static bool editor_active;
 static int menu=-1;
 static unsigned selected_tool;
+enum { WorkedSteps = 1 };
+static unsigned answer_length=WorkedSteps, pending_answer_length=WorkedSteps;
+
+#ifdef PICO_LINK_UNIFIED
+static const char draft_record[]="calcgpt_draft.py";
+static const char draft_owner[]="# CalcGPT draft v1 ";
+enum { DraftRecordSize = sizeof(draft_owner) + 32 + 4 + 2*(sizeof(draft)-1) };
+
+static unsigned from_hex(char ch) {
+    if (ch>='0' && ch<='9') return ch-'0';
+    if (ch>='a' && ch<='f') return ch-'a'+10;
+    return 256;
+}
+
+static void restore_draft(void) {
+    ScriptStore store=calculator_script_store();
+    ScriptRecord record;
+    size_t position=0;
+    while (script_record_next(store,&position,&record)) {
+        if (strcmp(record.name,draft_record)) continue;
+        if (record.size!=DraftRecordSize ||
+            strncmp(record.source,draft_owner,sizeof(draft_owner)-1)) return;
+        const char *data=record.source+sizeof(draft_owner)-1;
+        for (unsigned i=0;i<32;i++) if (from_hex(data[i])>15) return;
+        unsigned position_in_draft=0;
+        for (unsigned i=32;i<36;i++) {
+            unsigned digit=from_hex(data[i]);
+            if (digit>15) return;
+            position_in_draft=16*position_in_draft+digit;
+        }
+        char restored[sizeof(draft)]={0};
+        for (unsigned i=0;i<sizeof(draft)-1;i++) {
+            unsigned high=from_hex(data[36+2*i]), low=from_hex(data[37+2*i]);
+            if (high>15 || low>15) return;
+            restored[i]=(char)((high<<4)|low);
+        }
+        if (position_in_draft>strlen(restored)) return;
+        memcpy(chat,data,32);
+        chat[32]=0;
+        memcpy(draft,restored,sizeof(draft));
+        cursor=position_in_draft;
+        return;
+    }
+}
+
+static void save_draft(void) {
+    if (!chat[0]) return;
+    static const char hex[]="0123456789abcdef";
+    char record[DraftRecordSize];
+    memcpy(record,draft_owner,sizeof(draft_owner)-1);
+    char *data=record+sizeof(draft_owner)-1;
+    memcpy(data,chat,32);
+    for (unsigned i=0;i<4;i++) data[32+i]=hex[(cursor>>(12-4*i))&15];
+    size_t length=strlen(draft);
+    for (unsigned i=0;i<sizeof(draft)-1;i++) {
+        unsigned ch=i<length?(unsigned char)draft[i]:0;
+        data[36+2*i]=hex[ch>>4];
+        data[37+2*i]=hex[ch&15];
+    }
+    record[sizeof(record)-1]=0;
+    script_record_save(calculator_script_store(),draft_record,draft_owner,record,sizeof(record));
+}
+#endif
 
 static bool continuation(char ch) {
     return ((unsigned char)ch & 0xc0)==0x80;
@@ -128,33 +200,55 @@ static void draw(const char *notice);
 static void draw_composer(void);
 static unsigned rows_in_transcript(void);
 
+static void update_header(void) {
+    if (link && !embedded_session) refresh_pico_header(link,&next_header);
+}
+
+static bool open_bridge(void) {
+    if (link) return true;
+    if (!usb_is_plugged() || !bridge || !bridge(PicoLinkOpen,0)) return false;
+    link=bridge;
+    next_header=0;
+    update_header();
+    return true;
+}
+
 static int exchange(void) {
     reply[0]=0;
+    if (!open_bridge()) {
+        strcpy(reply,"!Mac bridge unavailable.");
+        return 0;
+    }
     if (!link(PicoWifiReset,0)) return 0;
     for (const unsigned char *p=(const unsigned char *)request;*p;p++) {
         if (!link(PicoWifiAppend,*p)) return 0;
     }
     if (!link(PicoWifiSubmit,3)) return 0;
+    bool sending=request[0]=='S' || request[0]=='T';
+    bool closing=request[0]=='X';
     const char *status;
     switch (request[0]) {
         case 'P': status="Checking Pico..."; break;
         case 'W': status="Checking Wi-Fi..."; break;
         case 'G': status="Checking gateway..."; break;
+        case 'B': status="Opening CalcGPT..."; break;
+        case 'O': status="Opening chat..."; break;
         case 'L': status="Loading saved chats..."; break;
         case 'H': status="Loading conversation..."; break;
         case 'N': status="Creating chat..."; break;
         case 'A': status="Opening chat..."; break;
         default: status="Waiting for reply..."; break;
     }
-    if (request[0]=='S') {
+    if (sending) {
         unsigned rows=rows_in_transcript();
         scroll=rows>ChatRows?rows-ChatRows:0;
     }
-    draw(status);
-    const uint64_t timeout=request[0]=='S'?45000:12000;
+    if (!closing) draw(status);
+    const uint64_t timeout=closing?1800:sending?45000:12000;
     uint64_t start=eadk_timing_millis(), last=0;
     bool recovery_checked=false;
     while (eadk_timing_millis()-start<timeout) {
+        update_header();
         uint64_t elapsed=eadk_timing_millis()-start;
         unsigned n=link(PicoWifiLength,0);
         if (n && n<sizeof(reply)) {
@@ -164,14 +258,14 @@ static int exchange(void) {
             return reply[0]=='+';
         }
         eadk_keyboard_state_t keys=sample_actions(eadk_keyboard_scan());
-        if (pressed(keys,eadk_key_back) || pressed(keys,eadk_key_home) || !usb_is_plugged())
-            break;
-        if (request[0]=='S' && elapsed>=1200 && !recovery_checked) {
+        if ((!closing && (pressed(keys,eadk_key_back) || pressed(keys,eadk_key_home))) ||
+            !usb_is_plugged()) break;
+        if (sending && elapsed>=700 && !recovery_checked) {
             recovery_checked=true;
             if (link(PicoLinkRecoverUnreadChat,0)==1)
                 draw("Reconnecting to Mac...");
         }
-        if (elapsed>=last) {
+        if (!closing && elapsed>=last) {
             last=elapsed+120;
             eadk_display_push_rect_uniform((eadk_rect_t){275,169,39,18},eadk_color_white);
             for (int i=0;i<3;i++) {
@@ -182,35 +276,22 @@ static int exchange(void) {
         eadk_timing_msleep(3);
     }
     link(PicoWifiReset,0);
-    strcpy(reply,request[0]=='S'?"!No reply. Press EXE to retry.":
+    strcpy(reply,sending?"!No reply. Press EXE to retry.":
            "!Could not load chats. Press VAR.");
     return 0;
 }
 
-static bool check_connection(void) {
-    model[0]=0;
-    const char *checks="PWG";
-    const char *errors[]={"Pico unavailable. VAR retries.",
-                          "Check Pico Wi-Fi. VAR retries.",
-                          "Gateway unavailable. VAR retries."};
-    for (unsigned i=0;checks[i];i++) {
-        request[0]=checks[i];
-        request[1]=0;
-        if (!exchange()) {
-            snprintf(reply,sizeof(reply),"!%s",errors[i]);
-            return false;
-        }
-    }
-    snprintf(model,sizeof(model),"%.42s",reply+1);
-    return true;
-}
-
 static eadk_event_t key(void) {
     for (;;) {
-        link(PicoLinkPoll,0);
+        if (link) link(PicoLinkPoll,0);
         int32_t timeout=320;
         unsigned mode=modifiers();
         eadk_event_t event=filter_action_event(eadk_event_get(&timeout));
+        if (link) {
+            refresh_modifiers();
+            update_header();
+        }
+        if (pressed(eadk_keyboard_scan(),eadk_key_home)) return eadk_event_back;
         if (editor_active) {
             if (mode==1 && event==eadk_event_ok) return OpenMaths;
             draw_composer();
@@ -222,7 +303,6 @@ static eadk_event_t key(void) {
                     if (event==digits[i]) return MenuEventBase+i;
             }
         }
-        refresh_modifiers();
         if (event<216) return event;
 
     }
@@ -232,18 +312,46 @@ static void id(char *out) {
     snprintf(out,17,"%08lx%08lx",(unsigned long)eadk_random(),(unsigned long)eadk_random());
 }
 
-static void load(unsigned long cursor) {
-    snprintf(request,sizeof(request),"H\n%s\n%lu",chat,cursor);
-    if (!exchange()) return;
-    const char *body=strchr(reply+1,'\n');
-    if (!body || (cursor && !body[1])) return;
-    before=strtoul(reply+1,NULL,10);
+static bool show_transcript(const char *page, unsigned long cursor) {
+    const char *body=strchr(page,'\n');
+    if (!body) return false;
+    if (cursor && !body[1]) return true;
+    before=strtoul(page,NULL,10);
     strcpy(transcript,body+1);
     unsigned rows=rows_in_transcript();
     scroll=rows>ChatRows ? rows-ChatRows : 0;
+    return true;
 }
 
-static bool choose_chat(bool initial) {
+static void load(unsigned long cursor) {
+    snprintf(request,sizeof(request),"H\n%s\n%lu",chat,cursor);
+    if (exchange()) show_transcript(reply+1,cursor);
+}
+
+static bool open_transcript(void) {
+    const char *model_end=strchr(reply+1,'\n');
+    if (!model_end || model_end-(reply+1)>=(int)sizeof(model)) return false;
+    const char *id_start=model_end+1;
+    const char *id_end=strchr(id_start,'\n');
+    if (!id_end || (id_end-id_start!=32 && !(id_end-id_start==1 && *id_start=='-')))
+        return false;
+    if (!show_transcript(id_end+1,0)) return false;
+    size_t model_length=model_end-(reply+1);
+    memcpy(model,reply+1,model_length);
+    model[model_length]=0;
+    if (id_end-id_start==32) {
+        memcpy(chat,id_start,32);
+        chat[32]=0;
+    } else chat[0]=0;
+    return true;
+}
+
+static bool bootstrap(void) {
+    strcpy(request,"B");
+    return exchange() && open_transcript();
+}
+
+static bool choose_chat(void) {
     unsigned offset=0, selected=0;
     for (;;) {
         snprintf(request,sizeof(request),"L\n%u",offset);
@@ -251,11 +359,6 @@ static bool choose_chat(bool initial) {
         char *list=strchr(reply+1,'\n');
         if (!list) list=reply+strlen(reply);
         else *list++=0;
-        if (initial && strlen(reply+1)==32) {
-            memcpy(chat,reply+1,33);
-            return true;
-        }
-        initial=false;
         char *rows[12];
         unsigned count=0;
         while (*list && count<12) {
@@ -282,14 +385,17 @@ static bool choose_chat(bool initial) {
             if(e==eadk_event_left && offset>=12) {offset-=12; selected=0; break;}
             if(e==eadk_event_right && count==12) {offset+=12; selected=0; break;}
             if(e==eadk_event_ok || e==eadk_event_exe) {
-                if (selected) snprintf(request,sizeof(request),"A\n%.32s",rows[selected-1]);
-                else {
-                    if (!new_chat_id[0]) id(new_chat_id);
-                    snprintf(request,sizeof(request),"N\n%s",new_chat_id);
+                if (selected) {
+                    snprintf(request,sizeof(request),"O\n%.32s",rows[selected-1]);
+                    return exchange() && open_transcript();
                 }
+                if (!new_chat_id[0]) id(new_chat_id);
+                snprintf(request,sizeof(request),"N\n%s",new_chat_id);
                 if (!exchange() || strlen(reply+1)!=32) return false;
                 new_chat_id[0]=0;
                 memcpy(chat,reply+1,33);
+                transcript[0]=0;
+                before=scroll=0;
                 return true;
             }
         }
@@ -396,7 +502,10 @@ static void draw(const char *notice) {
         }
     }
     draw_composer();
-    text("EXE Send   VAR Chats   OK Maths",10,219);
+    char footer[45];
+    snprintf(footer,sizeof(footer),embedded_session?"EXE Send  Temp chat  S9 %s":"EXE Send  VAR Chats  S9 %s",
+             prompt_menus[AnswerLengthMenu].tools[answer_length].label);
+    text(footer,10,219);
 }
 
 static void draw_composer(void) {
@@ -415,7 +524,7 @@ static void draw_composer(void) {
         end=start+sizeof(input)-1;
         while(continuation(draft[end])) end--;
     }
-    for(size_t i=start;i<end;i++) input[i-start]=draft[i]==Placeholder?'_':draft[i];
+    for(size_t i=start;i<end;i++) input[i-start]=draft[i]==Placeholder?'_':draft[i]=='\n'?' ':draft[i];
     input[end-start]=0;
     eadk_display_push_rect_uniform((eadk_rect_t){8,188,304,25},0xf79e);
     eadk_display_draw_string(draft[0]?input:"Message CalcGPT",
@@ -463,7 +572,8 @@ static bool equation_line(MathSpan line) {
     return false;
 }
 
-static bool equation_at(unsigned target, MathSpan *expression) {
+static unsigned scan_equations(unsigned target, MathSpan *expression) {
+    unsigned count=0;
     bool assistant=false, marked=false;
     for (const char *p=transcript;*p;) {
         const char *end=strchr(p,'\n');
@@ -472,26 +582,26 @@ static bool equation_at(unsigned target, MathSpan *expression) {
         else if (!marked && n==9 && !memcmp(p,"Assistant",9)) assistant=true;
         if (assistant && *p==29) {
             const char *finish=strchr(p+1,30);
-            if(!finish) return false;
-            if(finish>p+1 && target--==0) {
+            if(!finish) break;
+            if(finish>p+1 && count++==target) {
                 *expression=(MathSpan){p+1,finish-p-1};
-                return true;
+                return count;
             }
             p=finish+1;
             marked=true;
             continue;
         }
         if (assistant && !marked && !memchr(p,29,n) &&
-            equation_line((MathSpan){p,n}) && target--==0) {
+            equation_line((MathSpan){p,n}) && count++==target) {
             *expression=(MathSpan){p,n};
-            return true;
+            return count;
         }
         const char *start=assistant?memchr(p,29,n):NULL;
         if(start) {p=start;continue;}
         marked=false;
         p+=n+(end!=NULL);
     }
-    return false;
+    return count;
 }
 
 static void formula_glyph(const char *value,int x,int baseline,bool large) {
@@ -530,7 +640,8 @@ static bool editable_formula(MathSpan expression,char *out,size_t capacity,bool 
 static const char *browse_maths(void) {
     unsigned selected=0;
     MathSpan expression;
-    if(!equation_at(0,&expression)) return "No maths found on this page.";
+    unsigned count=scan_equations((unsigned)-1,NULL);
+    if(!count) return "No maths found on this page.";
     bool opened=false;
     int horizontal=0, vertical=0;
     for(;;) {
@@ -554,7 +665,7 @@ static const char *browse_maths(void) {
                     return "Expression is too long to copy.";
                 if(event==eadk_event_ok)
                     return insert_text(value,false)?"Expression inserted.":"Draft is full.";
-                if(!link(PicoLinkClipboardReset,0)) return "Clipboard unavailable.";
+                if(!link || !link(PicoLinkClipboardReset,0)) return "Clipboard unavailable.";
                 for(const unsigned char *p=(const unsigned char *)value;*p;p++)
                     if(!link(PicoLinkClipboardAppend,*p)) return "Clipboard unavailable.";
                 return link(PicoLinkClipboardCommit,0)
@@ -564,7 +675,8 @@ static const char *browse_maths(void) {
             text("Select maths from this page",10,24);
             unsigned top=selected>6?selected-6:0;
             MathSpan item;
-            for(unsigned i=top;i<top+7 && equation_at(i,&item);i++) {
+            for(unsigned i=top;i<top+7 && i<count;i++) {
+                scan_equations(count-1-i,&item);
                 size_t n=transcript_line(item.text);
                 if(n>item.size) n=item.size;
                 if(n>156) n=156;
@@ -578,34 +690,68 @@ static const char *browse_maths(void) {
             eadk_event_t event=key();
             if(event==eadk_event_back) return "";
             if(event==eadk_event_up && selected) selected--;
-            if(event==eadk_event_down && equation_at(selected+1,&expression)) selected++;
-            if(event==eadk_event_ok && equation_at(selected,&expression)) {
+            if(event==eadk_event_down && selected+1<count) selected++;
+            if(event==eadk_event_ok) {
+                scan_equations(count-1-selected,&expression);
                 opened=true; horizontal=vertical=0;
             }
         }
     }
 }
 
-int main(void) {
+static int run_calcgpt(const char *prefill) {
     init_action_keys();
-    if (!usb_is_plugged()) return 0;
+    if (!prefill && !usb_is_plugged()) return 0;
     const volatile uint32_t *t=_userland_trampoline_address;
     if (t[1]!=PICO_LINK_MAGIC || t[2]!=~PICO_LINK_MAGIC || !(t[3]&1) ||
-        t[3]<0x90420000 || t[3]>=0x907f0000) return 0;
-    link=(Link)(uintptr_t)t[3];
-    if (!link(PicoLinkOpen,0)) return 0;
-    refresh_modifiers();
-    bool online=check_connection();
-    bool selected=online && choose_chat(true);
-    if (selected) load(0);
-    const char *notice=selected?"":reply[0]=='!'?reply+1:"VAR opens chats";
+        t[3]<0x90420000 || t[3]>=0x907f0000) return -1;
+    bridge=(Link)(uintptr_t)t[3];
+    link=NULL;
+    embedded_session=prefill!=NULL;
+    if (!prefill && !open_bridge()) return -1;
+#ifdef PICO_LINK_UNIFIED
+    if (!embedded_session) restore_draft();
+#endif
+    char previous_chat[sizeof(chat)];
+    memcpy(previous_chat,chat,sizeof(chat));
+    menu=-1;
+    bool online=!prefill && usb_is_plugged() && bootstrap();
+    bool selected=online && (chat[0] || choose_chat());
+    if (selected) {
+        if (strcmp(previous_chat,chat)!=0) {
+            draft[0]=message_id[0]=new_chat_id[0]=0;
+            cursor=0;
+        }
+    }
+    if (prefill) {
+        temporary_chat[0]=0;
+        answer_length=WorkedSteps;
+        size_t length=strlen(prefill);
+        if (length>=sizeof(draft)) {
+            length=sizeof(draft)-1;
+            while (length && continuation(prefill[length])) length--;
+        }
+        memcpy(draft,prefill,length);
+        draft[length]=0;
+        cursor=0;
+        message_id[0]=transcript[0]=model[0]=reply[0]=0;
+        scroll=before=0;
+        eadk_display_push_rect_uniform((eadk_rect_t){0,0,320,18},0xfda6);
+        eadk_display_draw_string("CALCGPT",(eadk_point_t){135,2},false,
+                                 eadk_color_white,0xfda6);
+    }
+    const char *notice=selected?"":!usb_is_plugged()?"Mac disconnected":
+        prefill?"Review prompt. EXE sends.":reply[0]=='!'?reply+1:"VAR opens chats";
     for (;;) {
         editor_active=true;
         draw(notice);
         eadk_event_t e=key();
         editor_active=false;
+        if (pressed(eadk_keyboard_scan(),eadk_key_home)) break;
         if (e>=MenuEventBase && !message_id[0]) {
-            menu=e-MenuEventBase; selected_tool=0; continue;
+            menu=e-MenuEventBase;
+            selected_tool=menu==AnswerLengthMenu?answer_length:0;
+            continue;
         }
         if (menu>=0) {
             const Prompt *tools=prompt_menus[menu].tools;
@@ -622,7 +768,8 @@ int main(void) {
             if(e==eadk_event_ok || e==eadk_event_exe) pick=selected_tool;
             if(pick<count) {
                 size_t start=cursor;
-                if(insert_text(tools[pick].prompt,true)) {
+                if(menu==AnswerLengthMenu) answer_length=pick;
+                else if(insert_text(tools[pick].prompt,true)) {
                     cursor=start;
                     next_blank();
                     notice="";
@@ -633,9 +780,15 @@ int main(void) {
         }
         if (e==eadk_event_back) break;
         if (e==eadk_event_var) {
+            if (embedded_session) {notice="Temporary chat. Back returns to NumAI.";continue;}
             if (message_id[0]) {notice="Retry or clear the pending draft first";continue;}
-            if (!online) online=check_connection();
-            if (online && choose_chat(false)) {draft[0]=0;cursor=0;load(0);notice="";}
+            char old_chat[sizeof(chat)];
+            memcpy(old_chat,chat,sizeof(chat));
+            if (choose_chat()) {
+                online=true;
+                if (strcmp(old_chat,chat)!=0) {draft[0]=0;cursor=0;}
+                notice="";
+            }
             else notice=reply[0]=='!'?reply+1:"";
         } else if (e==eadk_event_left && !message_id[0]) {
             move_cursor(-1);
@@ -649,15 +802,31 @@ int main(void) {
             else if(before>1 && chat[0] && !message_id[0]) load(before);
         } else if (e==eadk_event_down && scroll+ChatRows<rows_in_transcript()) {
             scroll++;
-        } else if (e==eadk_event_exe && draft[0] && chat[0]) {
+        } else if (e==eadk_event_exe && draft[0]) {
+            if (!usb_is_plugged()) {notice="Mac disconnected. Reconnect to send.";continue;}
+            if (!embedded_session && (!online || !chat[0])) {
+                if (!online) online=bootstrap();
+                if (!online || (!chat[0] && !choose_chat())) {
+                    notice=reply[0]=='!'?reply+1:"Choose a chat with VAR.";
+                    continue;
+                }
+            }
             if (strchr(draft,Placeholder)) {
                 next_blank();
                 notice="Fill in the blanks before sending.";
                 continue;
             }
-            if (!message_id[0]) id(message_id);
-            snprintf(request,sizeof(request),"S\n%s\n%s\n%s",chat,message_id,draft);
-            if(exchange()) {
+            if (!message_id[0]) {
+                id(message_id);
+                pending_answer_length=answer_length;
+            }
+            if (embedded_session && !temporary_chat[0]) id(temporary_chat);
+            snprintf(request,sizeof(request),"%c%u\n%s\n%s\n%s",
+                     embedded_session?'T':'S',pending_answer_length,
+                     embedded_session?temporary_chat:chat,message_id,draft);
+            bool answered=exchange();
+            if (answered || reply[0]=='?') answer_length=WorkedSteps;
+            if(answered) {
                 size_t length=strlen(transcript);
                 if (length+strlen(draft)+strlen(reply)+24>=sizeof(transcript)) {
                     transcript[0]=0;
@@ -670,7 +839,7 @@ int main(void) {
                 unsigned rows=rows_in_transcript();
                 scroll=rows>ChatRows?rows-ChatRows:0;
                 notice="";
-            } else notice=reply+1;
+            } else notice=reply[0]?reply+1:"Gateway unavailable. Retry with EXE.";
         } else if(e==eadk_event_clear) {
             draft[0]=message_id[0]=0; cursor=0;
             notice="";
@@ -684,6 +853,33 @@ int main(void) {
             }
         }
     }
-    link(PicoLinkClose,1);
+    if (embedded_session) {
+        if (temporary_chat[0] && link && usb_is_plugged()) {
+            snprintf(request,sizeof(request),"X\n%s",temporary_chat);
+            exchange();
+        }
+        memset(temporary_chat,0,sizeof(temporary_chat));
+        memset(draft,0,sizeof(draft));
+        memset(transcript,0,sizeof(transcript));
+        memset(reply,0,sizeof(reply));
+        memset(request,0,sizeof(request));
+        message_id[0]=0;
+        cursor=0;
+    }
+#ifdef PICO_LINK_UNIFIED
+    else save_draft();
+#endif
+    if (link) link(PicoLinkClose,1);
+    link=NULL;
     return 0;
 }
+
+#ifdef PICO_LINK_EMBEDDED
+bool calcgpt_open_prompt(const char *prompt) {
+    return run_calcgpt(prompt)>=0;
+}
+#else
+int main(void) {
+    return run_calcgpt(NULL);
+}
+#endif

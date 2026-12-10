@@ -8,6 +8,7 @@ import os
 import struct
 import time
 import termios
+from pathlib import Path
 
 import usb.core
 import usb.util
@@ -47,6 +48,7 @@ w=network.WLAN(network.STA_IF)
 if w.active():
     w.disconnect()
     w.active(False)
+_wifi_autojoin_paused=True
 _wifi_session=None
 print(int(not w.isconnected()))
 """,
@@ -107,7 +109,7 @@ else:
 
 def read_request(device):
     try:
-        head = bytes(device.ctrl_transfer(0xC0, 0x68, 0, 0, 60, timeout=800))
+        head = bytes(device.ctrl_transfer(0xC0, 0x68, 0, 0, 60, timeout=350))
     except usb.core.USBError as error:
         if error.errno != 32 and error.backend_error_code != -9:
             raise
@@ -129,14 +131,45 @@ def read_request(device):
     return bytes(device.ctrl_transfer(0xC0, 0x62, 0, 0, 253, timeout=800))
 
 
+WIFI_PROFILES = (Path(__file__).resolve().parent.parent / "pico/wifi_profiles.py").read_text()
+
+
+def wifi_profiles(serial, command, ssid=b""):
+    call = f"wifi_profile_command({command}, {ssid.hex()!r})"
+    timeout = 20 if command == 7 else 8
+    probe = f"print(json.dumps({call}) if 'wifi_profile_command' in globals() else 'unloaded')\n"
+    result = execute(serial, probe, timeout).strip()
+    if result == "unloaded":
+        result = execute(serial, WIFI_PROFILES + f"\nprint(json.dumps({call}))\n", timeout)
+    return json.loads(result)
+
+
+def connection_health(serial):
+    if serial is None:
+        return b"+1200"
+    results = bytearray(b"+1000")
+    for index, command in enumerate((b"P", b"W", b"G"), 2):
+        try:
+            passed = chat_exchange(serial, command).startswith(b"+")
+        except (OSError, RuntimeError, TimeoutError, ValueError, termios.error):
+            passed = False
+        results[index] = ord("1" if passed else "2")
+        if not passed:
+            break
+    return bytes(results)
+
+
 def wifi_operation(device, serial, pending=None):
     request = read_request(device)
     if len(request) < 5 or request[:1] not in (b"W", b"C") or len(request) != 5 + request[4]:
         return
     action = request[1]
+    if serial is None and action != 3:
+        return
     generation = int.from_bytes(request[2:4], "little")
-    is_control = action == 2 and len(request) == 7 and request[5] == 0
-    is_details = is_control and request[6] == 4
+    is_control = action == 2 and len(request) >= 7 and request[5] == 0
+    command = request[6] if is_control else 0
+    is_details = command in (4, 5)
     if pending is not None and (action not in (2, 3) or is_details) and pending:
         pending.clear()
     if action == 2 and not is_details and pending is not None and pending.get("generation") == generation:
@@ -155,7 +188,13 @@ def wifi_operation(device, serial, pending=None):
             response = pending["response"]
         else:
             try:
-                response = chat_exchange(serial, request[5:])
+                payload = request[5:]
+                if payload == b"D":
+                    response = connection_health(serial)
+                elif serial is None:
+                    response = b"!Pico disconnected. Retry with EXE."
+                else:
+                    response = chat_exchange(serial, payload)
             except (OSError, RuntimeError, TimeoutError, ValueError, termios.error) as error:
                 print(f"CalcGPT request failed ({type(error).__name__})", flush=True)
                 response = b"!Pico or gateway unavailable. Retry with EXE."
@@ -189,7 +228,7 @@ print(json.dumps(list(dict.fromkeys(r[0].hex() for r in w.scan() if r[0]))[:12])
             response = b"".join(name[:32] + b"\0" for name in names) or b"\0"
         except (ValueError, RuntimeError, TimeoutError):
             response = b"\0"
-    elif is_details:
+    elif command == 4:
         try:
             details = json.loads(execute(serial, WIFI_DETAILS, 5))
             if details is None:
@@ -201,6 +240,19 @@ print(json.dumps(list(dict.fromkeys(r[0].hex() for r in w.scan() if r[0]))[:12])
                 duration = f"{seconds//3600}h {seconds//60%60:02d}m {seconds%60:02d}s"
                 response = b"\1" + f"{name}\n{ip}\n{duration}".encode("ascii")
         except (OSError, RuntimeError, TimeoutError, ValueError, TypeError):
+            response = b"\xfc"
+    elif 5 <= command <= 8:
+        try:
+            result = wifi_profiles(serial, command, request[7:])
+            if command == 5:
+                current, profiles = result
+                response = b"\x01" + b"".join(
+                    bytes([1 if profile == current else 2]) + bytes.fromhex(profile) + b"\0"
+                    for profile in profiles
+                )
+            else:
+                response = bytes([int(result)])
+        except (OSError, RuntimeError, TimeoutError, ValueError, TypeError, termios.error):
             response = b"\xfc"
     elif is_control:
         source = WIFI_CONTROL.get(request[6])
@@ -222,11 +274,17 @@ w.active(True)
 try:
     w.disconnect()
     _wifi_session=None
+    _wifi_pending=None
+    _wifi_autojoin_paused=False
+    _wifi_next_attempt=time.ticks_add(time.ticks_ms(), 30000)
     w.connect({ssid!r}, {password!r})
     deadline = time.ticks_add(time.ticks_ms(), 15000)
     while not w.isconnected() and w.status() >= 0 and time.ticks_diff(deadline, time.ticks_ms()) > 0:
         time.sleep_ms(100)
-    print(int(w.isconnected()))
+    connected = w.isconnected()
+    if connected:
+        _wifi_pending=({ssid.hex()!r}, {password.hex()!r})
+    print(int(connected))
 except OSError:
     print(0)
 """
@@ -271,6 +329,16 @@ def main():
                     print("Pico USB disconnected; waiting to reconnect", flush=True)
                 finally:
                     os.close(serial)
+        if args.wifi:
+            device = usb.core.find(idVendor=VID, idProduct=PID)
+            if device is not None:
+                try:
+                    wifi_operation(device, None)
+                    device.ctrl_transfer(0x40, 0x65, 0, 0, b"", timeout=500)
+                except usb.core.USBError:
+                    pass
+                finally:
+                    usb.util.dispose_resources(device)
         time.sleep(1)
 
 
@@ -295,10 +363,13 @@ def run_relay(args, serial, port):
                     except usb.core.USBError as error:
                         if error.errno != 32:
                             print(f"USB mailbox error: errno={error.errno}, backend={error.backend_error_code}", flush=True)
+                            # Rediscover the calculator after a failed mailbox read.
+                            time.sleep(0.03)
+                            continue
                 if args.wifi and time.monotonic() >= next_status:
                     next_status = time.monotonic() + 5
                     try:
-                        status = 1 + int(execute(serial, WIFI_CONTROL[1], 3))
+                        status = 1 + int(wifi_profiles(serial, 9))
                     except (OSError, RuntimeError, TimeoutError, ValueError, termios.error):
                         status = 0
                     try:
@@ -333,7 +404,7 @@ def run_relay(args, serial, port):
         else:
             active_address = None
             pending.clear()
-        time.sleep(0.1)
+        time.sleep(0.04 if device is None else 0.1)
 
 
 if __name__ == "__main__":
